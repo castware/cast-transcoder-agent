@@ -1,0 +1,13 @@
+# build outputs
+/publish/install/transcoding-agent
+/publish/install/ffmpeg
+/publish/install/ffprobe
+
+# go
+/vendor/
+
+# editor
+.vscode/
+.idea/
+*.swp
+agent_reference/
