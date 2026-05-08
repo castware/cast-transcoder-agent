@@ -11,3 +11,5 @@
 .idea/
 *.swp
 agent_reference/
+publish/ffmpeg
+publish/ffprobe

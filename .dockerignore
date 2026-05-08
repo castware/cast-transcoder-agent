@@ -1,0 +1,26 @@
+# Docker 빌드 컨텍스트에서 제외할 항목.
+# publish/docker/Dockerfile 은 go.mod / go.sum / cmd / internal 만 사용한다.
+
+.git
+.gitignore
+.claude
+.vscode
+.idea
+
+# 빌드 산출물
+publish/install/transcoding-agent
+publish/install/ffmpeg
+publish/install/ffprobe
+
+# 참고 자료/문서
+agent_reference
+*.md
+README.md
+
+# 도커 디렉토리 자체는 빌드 컨텍스트에 포함될 필요 없음 (Dockerfile 만 ADD 됨)
+publish/docker
+
+# 임시/에디터
+*.swp
+*.swo
+*.log

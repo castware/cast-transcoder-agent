@@ -1,0 +1,79 @@
+# Cast Transcoding Agent - Docker Compose
+#
+# 사용법:
+#   1) cp agent.env.example agent.env  ;  agent.env 편집 (AGENT_NAME, API_ENDPOINT_URL 등)
+#   2) (선택) .env 파일 생성하여 호스트 UID/GID 지정:
+#        echo "TRANSCODER_UID=$(id -u transcoder 2>/dev/null || echo 998)" >  .env
+#        echo "TRANSCODER_GID=$(id -g transcoder 2>/dev/null || echo 998)" >> .env
+#      → NAS bind mount 의 호스트 권한과 컨테이너 사용자를 일치시키기 위함.
+#   3) docker compose build
+#   4) docker compose up -d
+#   5) docker compose logs -f
+#
+# 빌드 컨텍스트는 프로젝트 루트(../..) 이며, Dockerfile 은 publish/docker/Dockerfile 이다.
+
+services:
+  transcoding-agent:
+    build:
+      context: ../..
+      dockerfile: publish/docker/Dockerfile
+      args:
+        # 호스트 transcoder 사용자와 UID/GID 일치 (.env 파일 또는 export 로 주입)
+        TRANSCODER_UID: ${TRANSCODER_UID:-998}
+        TRANSCODER_GID: ${TRANSCODER_GID:-998}
+    image: transcoding-agent:latest
+    container_name: transcoding-agent
+
+    # NATS/API 가 사내 네트워크/사설망에 있는 경우 host 네트워크가 가장 단순하다.
+    # bridge 네트워크가 필요하면 아래 줄을 주석 처리하라.
+    network_mode: host
+
+    env_file:
+      - ./agent.env
+
+    # 컨테이너 내부 기본 경로는 Dockerfile 의 ENV 와 일치한다.
+    volumes:
+      # ── 영속 데이터 ───────────────────────────────────────────────────
+      # 기본은 named volume. 호스트에서 직접 접근/백업하려면 bind mount 로 교체:
+      #   - /var/lib/transcoding-agent:/var/lib/transcoding-agent
+      #   - /var/log/transcoding-agent:/var/log/transcoding-agent
+      - agent-state:/var/lib/transcoding-agent
+      - agent-logs:/var/log/transcoding-agent
+
+      # ── NAS 마운트 (호스트 환경에 맞춰 주석 해제) ─────────────────────
+      # 컨테이너 안에서도 동일 경로로 보여야 API/queue 의 절대 경로가 그대로 동작한다.
+      # 호스트 NAS 가 transcoder UID 소유여야 컨테이너에서 쓰기 가능 (Dockerfile ARG 참조).
+      # - /nas1:/nas1
+      # - /nas2:/nas2
+
+      # ── 정적 ffmpeg/ffprobe 사용 (운영 정책상 필요할 때) ────────────
+      # publish/install/INSTALL.md §2.2 에서 권장하는 johnvansickle 정적 빌드 등을 사용하려면:
+      # - /opt/static-ffmpeg/ffmpeg:/opt/transcoding-agent/ffmpeg:ro
+      # - /opt/static-ffmpeg/ffprobe:/opt/transcoding-agent/ffprobe:ro
+
+    restart: unless-stopped
+
+    # systemd unit 의 KillSignal=SIGTERM, TimeoutStopSec=120 와 동일.
+    stop_signal: SIGTERM
+    stop_grace_period: 120s
+
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+    # 보안 강화 옵션 (systemd unit 의 NoNewPrivileges=true 와 동등)
+    security_opt:
+      - no-new-privileges:true
+
+    # 컨테이너가 stdout 으로도 로그를 내보내므로 docker logs 에서 확인 가능.
+    # 파일 로그(LOG_FILE) 는 위 agent-logs 볼륨에 일자별로 회전 저장된다.
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  agent-state:
+  agent-logs:
