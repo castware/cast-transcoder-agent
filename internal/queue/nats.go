@@ -125,27 +125,51 @@ func parseMessage(raw jetstream.Msg, logger *slog.Logger) (*natsMessage, error) 
 	}
 
 	var payload struct {
-		JobID int64 `json:"jobId"`
+		JobID flexInt64 `json:"jobId"`
 	}
 	data := raw.Data()
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return nil, fmt.Errorf("decode payload: %w (data=%q)", err, util.Truncate(string(data), 256))
 	}
-	if payload.JobID == 0 {
+	if int64(payload.JobID) == 0 {
 		return nil, fmt.Errorf("missing or zero jobId in payload (data=%q)", util.Truncate(string(data), 256))
 	}
 
 	entryID := strconv.FormatUint(md.Sequence.Stream, 10)
 	logger.Info("message received",
-		"jobId", payload.JobID,
+		"jobId", int64(payload.JobID),
 		"entryId", entryID,
 		"subject", raw.Subject(),
 		"deliveries", md.NumDelivered,
 	)
 	return &natsMessage{
-		jobID:   payload.JobID,
+		jobID:   int64(payload.JobID),
 		entryID: entryID,
 		raw:     raw,
 	}, nil
+}
+
+// flexInt64 accepts both JSON number (3) and JSON string ("3") for int64 fields.
+// Cast Transcoder publisher 가 jobId 를 문자열로 발행하는 경우가 있어 lenient parse 적용.
+type flexInt64 int64
+
+func (f *flexInt64) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" {
+		return nil
+	}
+	// strip surrounding quotes if present
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+	}
+	if s == "" {
+		return nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return fmt.Errorf("flexInt64: cannot parse %q: %w", s, err)
+	}
+	*f = flexInt64(n)
+	return nil
 }
 
