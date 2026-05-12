@@ -18,10 +18,10 @@ import (
 )
 
 type Result struct {
-	ExitCode   int
-	StderrTail string
-	OutputSize int64
-	OutputPath string
+	ExitCode    int
+	StderrTail  string
+	OutputPaths []string
+	OutputSizes []int64
 }
 
 type RunOptions struct {
@@ -39,14 +39,19 @@ func NewRunner(binPath string, logger *slog.Logger) *Runner {
 }
 
 func (r *Runner) Run(ctx context.Context, job *Job, opts RunOptions) (*Result, error) {
-	if err := os.MkdirAll(filepath.Dir(job.OutputPath), 0o755); err != nil {
-		return nil, fmt.Errorf("create output dir: %w", err)
+	if len(job.OutputPaths) == 0 {
+		return nil, fmt.Errorf("no output paths")
+	}
+	for _, p := range job.OutputPaths {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return nil, fmt.Errorf("create output dir: %w", err)
+		}
 	}
 
 	r.logger.Info("ffmpeg start",
 		"bin", r.binPath,
 		"input", job.InputPath,
-		"output", job.OutputPath,
+		"outputs", job.OutputPaths,
 		"totalSeconds", opts.TotalSeconds,
 		"args", strings.Join(job.Args, " "),
 	)
@@ -101,24 +106,27 @@ func (r *Runner) Run(ctx context.Context, job *Job, opts RunOptions) (*Result, e
 		if errors.As(waitErr, &ee) {
 			exitCode = ee.ExitCode()
 		} else {
-			return &Result{ExitCode: -1, StderrTail: tail.String(), OutputPath: job.OutputPath}, fmt.Errorf("ffmpeg wait: %w", waitErr)
+			return &Result{ExitCode: -1, StderrTail: tail.String(), OutputPaths: job.OutputPaths}, fmt.Errorf("ffmpeg wait: %w", waitErr)
 		}
 	}
 
 	res := &Result{
-		ExitCode:   exitCode,
-		StderrTail: tail.String(),
-		OutputPath: job.OutputPath,
+		ExitCode:    exitCode,
+		StderrTail:  tail.String(),
+		OutputPaths: job.OutputPaths,
+		OutputSizes: make([]int64, len(job.OutputPaths)),
 	}
 	if exitCode == 0 {
-		if fi, err := os.Stat(job.OutputPath); err == nil {
-			res.OutputSize = fi.Size()
+		for i, p := range job.OutputPaths {
+			if fi, err := os.Stat(p); err == nil {
+				res.OutputSizes[i] = fi.Size()
+			}
 		}
 	}
 	r.logger.Info("ffmpeg done",
 		"exitCode", exitCode,
-		"output", job.OutputPath,
-		"outputSize", res.OutputSize,
+		"outputs", job.OutputPaths,
+		"outputSizes", res.OutputSizes,
 		"elapsedMs", time.Since(startedAt).Milliseconds(),
 	)
 	return res, nil
