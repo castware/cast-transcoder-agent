@@ -107,62 +107,77 @@ func (r *Runner) Process(ctx context.Context, msg queue.Message) {
 	})
 
 	itemIndex := indexProfileItems(jobResp.Profiles)
-	successLines := make([]api.SuccessLine, 0, len(details))
 
+	outputs := make([]ffmpeg.OutputSpec, 0, len(details))
+	items := make([]*api.ProfileItem, 0, len(details))
+	presetIDs := make([]int64, 0, len(details))
 	for i := range details {
 		d := &details[i]
-		dlog := log.With("presetId", d.PresetID, "sortOrder", d.SortOrder)
-
 		item := itemIndex[[2]int64{d.ProfileID, d.PresetID}]
 		if item == nil {
-			r.reportFail(ctx, jobID, entryID, fmt.Sprintf("profile item not found: profileId=%d presetId=%d", d.ProfileID, d.PresetID), dlog)
+			r.reportFail(ctx, jobID, entryID, fmt.Sprintf("profile item not found: profileId=%d presetId=%d", d.ProfileID, d.PresetID), log.With("presetId", d.PresetID, "sortOrder", d.SortOrder))
 			r.terminate(msg, log)
 			return
 		}
+		outputs = append(outputs, ffmpeg.OutputSpec{Detail: d, Item: item})
+		items = append(items, item)
+		presetIDs = append(presetIDs, d.PresetID)
+	}
 
-		ffJob, err := ffmpeg.BuildJob(job, d, item, ffmpeg.BuildOptions{Policy: r.policy})
-		if err != nil {
-			r.reportFail(ctx, jobID, entryID, fmt.Sprintf("build ffmpeg args: %v", err), dlog)
-			r.terminate(msg, log)
+	ffJob, err := ffmpeg.BuildJob(job, outputs, ffmpeg.BuildOptions{Policy: r.policy})
+	if err != nil {
+		r.reportFail(ctx, jobID, entryID, fmt.Sprintf("build ffmpeg args: %v", err), log)
+		r.terminate(msg, log)
+		return
+	}
+
+	log.Info("transcode begin", "outputs", ffJob.OutputPaths, "presetCount", len(outputs))
+	startedAt := time.Now()
+	onProgress := r.makeProgressCallback(ctx, jobID, entryID, presetIDs, log)
+	result, runErr := r.ffmpeg.Run(ctx, ffJob, ffmpeg.RunOptions{
+		TotalSeconds: totalSeconds,
+		OnProgress:   onProgress,
+	})
+	elapsed := time.Since(startedAt)
+
+	if runErr != nil || (result != nil && result.ExitCode != 0) {
+		if ctx.Err() != nil {
+			log.Info("transcode aborted by shutdown; leaving for redelivery", "elapsedMs", elapsed.Milliseconds())
 			return
 		}
-
-		dlog.Info("transcode begin", "output", ffJob.OutputPath)
-		startedAt := time.Now()
-		onProgress := r.makeProgressCallback(ctx, jobID, entryID, d.PresetID, dlog)
-		result, runErr := r.ffmpeg.Run(ctx, ffJob, ffmpeg.RunOptions{
-			TotalSeconds: totalSeconds,
-			OnProgress:   onProgress,
-		})
-		elapsed := time.Since(startedAt)
-
-		if runErr != nil || (result != nil && result.ExitCode != 0) {
-			if ctx.Err() != nil {
-				dlog.Info("transcode aborted by shutdown; leaving for redelivery", "elapsedMs", elapsed.Milliseconds())
-				return
-			}
-			tail := ""
-			if result != nil {
-				tail = result.StderrTail
-			}
-			var remarks string
-			if runErr != nil {
-				remarks = fmt.Sprintf("ffmpeg run error: %v; tail: %s", runErr, util.LastLine(tail))
-			} else {
-				remarks = fmt.Sprintf("ffmpeg exit %d; tail: %s", result.ExitCode, util.LastLine(tail))
-			}
-			r.reportFail(ctx, jobID, entryID, remarks, dlog)
-			r.terminate(msg, log)
-			return
+		tail := ""
+		if result != nil {
+			tail = result.StderrTail
 		}
+		var remarks string
+		if runErr != nil {
+			remarks = fmt.Sprintf("ffmpeg run error: %v; tail: %s", runErr, util.LastLine(tail))
+		} else {
+			remarks = fmt.Sprintf("ffmpeg exit %d; tail: %s", result.ExitCode, util.LastLine(tail))
+		}
+		r.reportFail(ctx, jobID, entryID, remarks, log)
+		r.terminate(msg, log)
+		return
+	}
 
-		dlog.Info("transcode done", "outputSize", result.OutputSize, "elapsedMs", elapsed.Milliseconds())
+	log.Info("transcode done", "outputSizes", result.OutputSizes, "elapsedMs", elapsed.Milliseconds())
+
+	successLines := make([]api.SuccessLine, 0, len(details))
+	for i := range details {
+		d := &details[i]
+		item := items[i]
+		dlog := log.With("presetId", d.PresetID, "sortOrder", d.SortOrder)
+
+		var size int64
+		if i < len(result.OutputSizes) {
+			size = result.OutputSizes[i]
+		}
 
 		line := api.SuccessLine{
 			PresetID:       d.PresetID,
 			TranscodingSt:  "success",
 			TranscodingPrg: 100,
-			VideoFileSize:  result.OutputSize,
+			VideoFileSize:  size,
 			ThumbSt:        "pass",
 			CatalogSt:      "pass",
 			Remarks:        "ok",
@@ -322,8 +337,8 @@ func (r *Runner) buildStartRequest(ctx context.Context, sourcePath, entryID stri
 	return req
 }
 
-func (r *Runner) makeProgressCallback(ctx context.Context, jobID int64, entryID string, presetID int64, dlog *slog.Logger) func(int) {
-	if r.workingInterval <= 0 {
+func (r *Runner) makeProgressCallback(ctx context.Context, jobID int64, entryID string, presetIDs []int64, dlog *slog.Logger) func(int) {
+	if r.workingInterval <= 0 || len(presetIDs) == 0 {
 		return nil
 	}
 	var (
@@ -348,16 +363,20 @@ func (r *Runner) makeProgressCallback(ctx context.Context, jobID int64, entryID 
 		if ctx.Err() != nil {
 			return
 		}
-		req := &api.UpdateRequest{
-			UpdateMode:   "working",
-			RedisEntryID: entryID,
-			WorkingLines: []api.WorkingLine{{
-				PresetID:       presetID,
+		lines := make([]api.WorkingLine, 0, len(presetIDs))
+		for _, pid := range presetIDs {
+			lines = append(lines, api.WorkingLine{
+				PresetID:       pid,
 				TranscodingSt:  "working",
 				TranscodingPrg: percent,
 				ThumbSt:        "pass",
 				CatalogSt:      "pass",
-			}},
+			})
+		}
+		req := &api.UpdateRequest{
+			UpdateMode:   "working",
+			RedisEntryID: entryID,
+			WorkingLines: lines,
 		}
 		if _, err := r.api.Update(ctx, jobID, req); err != nil {
 			dlog.Warn("working update failed (continuing)", "err", err, "percent", percent)

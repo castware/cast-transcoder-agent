@@ -8,10 +8,16 @@ import (
 	"castware.com/transcoding-agent/internal/api"
 )
 
+type OutputSpec struct {
+	Detail *api.JobDetail
+	Item   *api.ProfileItem
+}
+
 type Job struct {
-	InputPath  string
-	OutputPath string
-	Args       []string
+	InputPath   string
+	OutputPaths []string
+	PresetIDs   []int64
+	Args        []string
 }
 
 type FilterPolicy struct {
@@ -24,15 +30,14 @@ type BuildOptions struct {
 	Policy FilterPolicy
 }
 
-func BuildJob(job *api.Job, detail *api.JobDetail, item *api.ProfileItem, opts BuildOptions) (*Job, error) {
-	inputPath := filepath.Join(job.SourceBasePath, job.SourceSubPath, job.SourceFileName)
-	outputPath := filepath.Join(detail.VideoBasePath, detail.VideoSubPath, detail.VideoFilename)
+func BuildJob(job *api.Job, outputs []OutputSpec, opts BuildOptions) (*Job, error) {
+	if len(outputs) == 0 {
+		return nil, fmt.Errorf("no outputs")
+	}
 
+	inputPath := filepath.Join(job.SourceBasePath, job.SourceSubPath, job.SourceFileName)
 	if inputPath == "" {
 		return nil, fmt.Errorf("input path empty")
-	}
-	if outputPath == "" {
-		return nil, fmt.Errorf("output path empty")
 	}
 
 	args := []string{
@@ -47,29 +52,48 @@ func BuildJob(job *api.Job, detail *api.JobDetail, item *api.ProfileItem, opts B
 	}
 	args = append(args, "-i", inputPath)
 
-	preset := &item.Preset
+	outputPaths := make([]string, 0, len(outputs))
+	presetIDs := make([]int64, 0, len(outputs))
 
-	if vf := buildVideoFilter(preset, opts.Policy); vf != "" {
-		args = append(args, "-vf", vf)
+	for _, o := range outputs {
+		d := o.Detail
+		item := o.Item
+		if d == nil || item == nil {
+			return nil, fmt.Errorf("output spec has nil detail or item")
+		}
+		outputPath := filepath.Join(d.VideoBasePath, d.VideoSubPath, d.VideoFilename)
+		if outputPath == "" {
+			return nil, fmt.Errorf("output path empty")
+		}
+
+		preset := &item.Preset
+
+		if vf := buildVideoFilter(preset, opts.Policy); vf != "" {
+			args = append(args, "-vf", vf)
+		}
+
+		args = append(args, buildVideoCodecArgs(preset)...)
+		args = append(args, buildAudioCodecArgs(preset)...)
+
+		if preset.Format != "" {
+			args = append(args, "-f", preset.Format)
+		}
+
+		if preset.ExtraCommand != nil && strings.TrimSpace(*preset.ExtraCommand) != "" {
+			args = append(args, sanitizeExtraArgs(splitArgs(*preset.ExtraCommand))...)
+		}
+
+		args = append(args, outputPath)
+
+		outputPaths = append(outputPaths, outputPath)
+		presetIDs = append(presetIDs, d.PresetID)
 	}
-
-	args = append(args, buildVideoCodecArgs(preset)...)
-	args = append(args, buildAudioCodecArgs(preset)...)
-
-	if preset.Format != "" {
-		args = append(args, "-f", preset.Format)
-	}
-
-	if preset.ExtraCommand != nil && strings.TrimSpace(*preset.ExtraCommand) != "" {
-		args = append(args, sanitizeExtraArgs(splitArgs(*preset.ExtraCommand))...)
-	}
-
-	args = append(args, outputPath)
 
 	return &Job{
-		InputPath:  inputPath,
-		OutputPath: outputPath,
-		Args:       args,
+		InputPath:   inputPath,
+		OutputPaths: outputPaths,
+		PresetIDs:   presetIDs,
+		Args:        args,
 	}, nil
 }
 
