@@ -4,7 +4,10 @@
       "Bash(go version *)",
       "Bash(go mod *)",
       "Bash(go build *)",
-      "Bash(go vet *)"
+      "Bash(go vet *)",
+      "Read(//d/Project/2020-12-15_Danal/2026-04-24_New/Program/TranscodingWeb/**)",
+      "Bash(python -c \"import ast; ast.parse\\(open\\('app/routers/api_agent.py',encoding='utf-8'\\).read\\(\\)\\); print\\('api_agent.py OK'\\)\")",
+      "Bash(go test *)"
     ]
   }
 }
