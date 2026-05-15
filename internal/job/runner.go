@@ -131,7 +131,7 @@ func (r *Runner) Process(ctx context.Context, msg queue.Message) {
 		presetIDs = append(presetIDs, d.PresetID)
 	}
 
-	ffJob, err := ffmpeg.BuildJob(job, outputs, ffmpeg.BuildOptions{Policy: r.policy})
+	ffJob, err := ffmpeg.BuildJob(sourcePath, outputs, ffmpeg.BuildOptions{Policy: r.policy})
 	if err != nil {
 		r.reportFail(ctx, jobID, entryID, fmt.Sprintf("build ffmpeg args: %v", err), log)
 		r.terminate(msg, log)

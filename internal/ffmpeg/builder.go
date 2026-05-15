@@ -30,14 +30,9 @@ type BuildOptions struct {
 	Policy FilterPolicy
 }
 
-func BuildJob(job *api.Job, outputs []OutputSpec, opts BuildOptions) (*Job, error) {
+func BuildJob(inputPath string, outputs []OutputSpec, opts BuildOptions) (*Job, error) {
 	if len(outputs) == 0 {
 		return nil, fmt.Errorf("no outputs")
-	}
-
-	inputPath := filepath.Join(job.SourceBasePath, job.SourceSubPath, job.SourceFileName)
-	if inputPath == "" {
-		return nil, fmt.Errorf("input path empty")
 	}
 
 	args := []string{
@@ -68,9 +63,6 @@ func BuildJob(job *api.Job, outputs []OutputSpec, opts BuildOptions) (*Job, erro
 			return nil, fmt.Errorf("output spec has nil detail or item")
 		}
 		outputPath := filepath.Join(d.VideoBasePath, d.VideoSubPath, d.VideoFilename)
-		if outputPath == "" {
-			return nil, fmt.Errorf("output path empty")
-		}
 
 		preset := &item.Preset
 
