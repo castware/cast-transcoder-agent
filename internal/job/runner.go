@@ -75,9 +75,16 @@ func (r *Runner) Process(ctx context.Context, msg queue.Message) {
 	job := &jobResp.Job
 
 	if job.QueueMessageID != "" && entryID != "" && job.QueueMessageID != entryID {
-		log.Info("stale message; ack and skip", "jobQueueMessageId", job.QueueMessageID)
-		r.terminate(msg, log)
-		return
+		resolved, action := r.resolveQueueMismatch(ctx, jobID, entryID, jobResp, log)
+		switch action {
+		case mismatchSkip:
+			r.terminate(msg, log)
+			return
+		case mismatchRedeliver:
+			return
+		}
+		jobResp = resolved
+		job = &jobResp.Job
 	}
 
 	sourcePath := filepath.Join(job.SourceBasePath, job.SourceSubPath, job.SourceFileName)
@@ -407,6 +414,65 @@ func (r *Runner) reportFail(ctx context.Context, jobID int64, entryID, remarks s
 	if _, err := r.api.Update(ctx, jobID, req); err != nil {
 		log.Error("fail update failed", "err", err)
 	}
+}
+
+type mismatchAction int
+
+const (
+	mismatchProceed mismatchAction = iota
+	mismatchSkip
+	mismatchRedeliver
+)
+
+// resolveQueueMismatch 는 수신 entryId 와 DB queueMessageId 가 다를 때 처리 방향을 정한다.
+// NATS 에서 두 값은 모두 stream sequence(정수) 다.
+//   - entryId < queueMessageId : 재작업으로 대체된 옛 메시지 → skip(ack)
+//   - entryId > queueMessageId : 웹이 재작업 메시지를 publish 한 직후 아직 DB commit 전.
+//     commit 이 반영될 때까지 GetJob 을 재조회한 뒤 진행한다.
+func (r *Runner) resolveQueueMismatch(ctx context.Context, jobID int64, entryID string, jobResp *api.JobResponse, log *slog.Logger) (*api.JobResponse, mismatchAction) {
+	got, gotOK := parseSeq(entryID)
+	cur, curOK := parseSeq(jobResp.Job.QueueMessageID)
+	if !gotOK || !curOK || got < cur {
+		log.Info("stale message; ack and skip", "jobQueueMessageId", jobResp.Job.QueueMessageID)
+		return nil, mismatchSkip
+	}
+
+	log.Info("entryId ahead of DB queueMessageId; awaiting web commit", "jobQueueMessageId", jobResp.Job.QueueMessageID)
+	deadline := time.Now().Add(15 * time.Second)
+	for attempt := 1; ; attempt++ {
+		select {
+		case <-ctx.Done():
+			return nil, mismatchRedeliver
+		case <-time.After(500 * time.Millisecond):
+		}
+
+		resp, err := r.api.GetJob(ctx, jobID)
+		if err != nil {
+			log.Warn("refetch during queue mismatch failed; will redeliver", "attempt", attempt, "err", err)
+			return nil, mismatchRedeliver
+		}
+
+		if resp.Job.QueueMessageID == entryID {
+			log.Info("queueMessageId caught up; proceeding", "attempts", attempt)
+			return resp, mismatchProceed
+		}
+		if freshCur, ok := parseSeq(resp.Job.QueueMessageID); ok && freshCur > got {
+			log.Info("superseded by newer rework; ack and skip", "jobQueueMessageId", resp.Job.QueueMessageID)
+			return nil, mismatchSkip
+		}
+		if time.Now().After(deadline) {
+			log.Warn("queueMessageId did not catch up before deadline; proceeding", "jobQueueMessageId", resp.Job.QueueMessageID)
+			return resp, mismatchProceed
+		}
+	}
+}
+
+func parseSeq(s string) (uint64, bool) {
+	n, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 func indexProfileItems(profiles []api.Profile) map[[2]int64]*api.ProfileItem {
