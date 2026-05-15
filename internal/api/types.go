@@ -108,6 +108,8 @@ type ProfileItem struct {
 	ProfileID            int64   `json:"profileId"`
 	PresetID             int64   `json:"presetId"`
 	SortOrder            int     `json:"sortOrder"`
+	RotationMode         string  `json:"rotationMode"`
+	AspectRatioMode      string  `json:"aspectRatioMode"`
 	ThumbYn              string  `json:"thumbYn"`
 	ThumbFormat          string  `json:"thumbFormat"`
 	ThumbPosition        int     `json:"thumbPosition"`
@@ -138,7 +140,6 @@ type Preset struct {
 	EncodingType    string  `json:"encodingType"`
 	CrfValue        int     `json:"crfValue"`
 	EncodingPreset  string  `json:"encodingPreset"`
-	AspectRatio     string  `json:"aspectratio"`
 	EncodingProfile string  `json:"encodingProfile"`
 	EncodingLevel   string  `json:"encodingLevel"`
 	Category        string  `json:"category"`

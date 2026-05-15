@@ -47,7 +47,13 @@ func BuildJob(job *api.Job, outputs []OutputSpec, opts BuildOptions) (*Job, erro
 		"-loglevel", "warning",
 		"-progress", "pipe:1",
 	}
-	if strings.EqualFold(opts.Policy.RotationMode, "ignore") {
+	// -noautorotate는 입력옵션이라 단일 ffmpeg 호출당 1개만 적용 가능.
+	// 다중 프리셋이 회전 모드가 달라도 입력은 공유하므로 정렬상 첫 항목 기준.
+	rotationMode := opts.Policy.RotationMode
+	if outputs[0].Item != nil && strings.TrimSpace(outputs[0].Item.RotationMode) != "" {
+		rotationMode = outputs[0].Item.RotationMode
+	}
+	if strings.EqualFold(rotationMode, "ignore") {
 		args = append(args, "-noautorotate")
 	}
 	args = append(args, "-i", inputPath)
@@ -68,7 +74,15 @@ func BuildJob(job *api.Job, outputs []OutputSpec, opts BuildOptions) (*Job, erro
 
 		preset := &item.Preset
 
-		if vf := buildVideoFilter(preset, opts.Policy); vf != "" {
+		itemPolicy := opts.Policy
+		if m := strings.TrimSpace(item.RotationMode); m != "" {
+			itemPolicy.RotationMode = m
+		}
+		if m := strings.TrimSpace(item.AspectRatioMode); m != "" {
+			itemPolicy.AspectRatioMode = m
+		}
+
+		if vf := buildVideoFilter(preset, itemPolicy); vf != "" {
 			args = append(args, "-vf", vf)
 		}
 
