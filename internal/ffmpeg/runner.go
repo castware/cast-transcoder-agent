@@ -154,12 +154,11 @@ func (r *Runner) parseProgress(stdout io.Reader, opts RunOptions) {
 		if opts.OnProgress == nil || totalUs <= 0 {
 			continue
 		}
+		// ffmpeg는 out_time_us와 out_time_ms를 모두 마이크로초로 출력한다
+		// (out_time_ms는 이름과 달리 ms가 아님). 따라서 단위 변환 없이 사용.
 		us, err := strconv.ParseInt(val, 10, 64)
 		if err != nil {
 			continue
-		}
-		if key == "out_time_ms" {
-			us *= 1000
 		}
 
 		percent := max(0, min(99, int(us*100/totalUs)))

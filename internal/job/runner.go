@@ -2,6 +2,7 @@ package job
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -378,11 +379,12 @@ func (r *Runner) makeProgressCallback(ctx context.Context, jobID int64, entryID 
 			RedisEntryID: entryID,
 			WorkingLines: lines,
 		}
+		body, _ := json.Marshal(req)
 		if _, err := r.api.Update(ctx, jobID, req); err != nil {
 			dlog.Warn("working update failed (continuing)", "err", err, "percent", percent)
 			return
 		}
-		dlog.Debug("working reported", "percent", percent)
+		dlog.Info("progress report sent to API", "body", string(body))
 	}
 }
 
