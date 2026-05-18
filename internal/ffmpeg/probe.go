@@ -10,15 +10,18 @@ import (
 	"strings"
 )
 
+// ProbeResult 는 ffprobe 로 분석한 입력 영상의 메타데이터다.
 type ProbeResult struct {
-	DurationString string
-	Seconds        int64
-	Width          int
-	Height         int
-	FileSize       int64
+	DurationString string // 재생 시간 "HH:MM:SS"
+	Seconds        int64  // 재생 시간(초, 반올림)
+	Width          int    // 영상 가로 픽셀
+	Height         int    // 영상 세로 픽셀
+	FileSize       int64  // 파일 크기(바이트)
 }
 
+// Probe 는 ffprobe 를 실행해 입력 영상의 길이/해상도/크기를 분석한다.
 func Probe(ctx context.Context, ffprobePath, inputPath string) (*ProbeResult, error) {
+	// JSON 형식으로 포맷 정보와 스트림 정보를 함께 출력하게 한다.
 	cmd := exec.CommandContext(ctx, ffprobePath,
 		"-v", "error",
 		"-hide_banner",
@@ -51,6 +54,7 @@ func Probe(ctx context.Context, ffprobePath, inputPath string) (*ProbeResult, er
 
 	res := &ProbeResult{}
 
+	// 재생 시간: 소수 초 문자열을 반올림해 정수 초로 변환.
 	if raw.Format.Duration != "" {
 		if d, err := strconv.ParseFloat(raw.Format.Duration, 64); err == nil && d > 0 {
 			res.Seconds = int64(d + 0.5)
@@ -62,6 +66,7 @@ func Probe(ctx context.Context, ffprobePath, inputPath string) (*ProbeResult, er
 			res.FileSize = sz
 		}
 	}
+	// 해상도: 첫 번째 유효한 비디오 스트림 기준.
 	for _, s := range raw.Streams {
 		if s.CodecType == "video" && s.Width > 0 && s.Height > 0 {
 			res.Width = s.Width
@@ -72,6 +77,7 @@ func Probe(ctx context.Context, ffprobePath, inputPath string) (*ProbeResult, er
 	return res, nil
 }
 
+// SecondsToHMS 는 초 단위 시간을 "HH:MM:SS" 문자열로 변환한다. 음수는 0으로 본다.
 func SecondsToHMS(seconds int64) string {
 	if seconds < 0 {
 		seconds = 0

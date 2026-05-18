@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>cast-transcoder-agent — 코드 설명</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<aside class="sidebar">
+  <h1>cast-transcoder-agent</h1>
+  <div class="sub">트랜스코딩 에이전트 · 코드 설명서</div>
+  <nav>
+    <a href="#intro">개요</a>
+    <a href="#stack">기술 스택</a>
+    <a href="#arch">전체 아키텍처</a>
+    <a href="#modules">모듈 지도</a>
+    <a class="section">에이전트 생명주기</a>
+    <a href="#lifecycle">기동 → 메인 루프</a>
+    <a href="#mainloop">메인 루프 상태</a>
+    <a class="section">Job 처리</a>
+    <a href="#jobflow">Job 처리 흐름</a>
+    <a href="#jobstate">단계별 상세</a>
+    <a class="page" href="process.html">→ 함수 상세: job.Process()</a>
+    <a class="page" href="internals.html">→ 심화: ffmpeg &amp; 큐</a>
+  </nav>
+</aside>
+
+<main class="content">
+  <h1 class="title">cast-transcoder-agent</h1>
+  <p class="lead">웹/API 서버가 할당한 영상 트랜스코딩 작업을 NATS 큐로 받아 ffmpeg로 처리하는 Go 에이전트.</p>
+
+  <!-- ───────── 개요 ───────── -->
+  <section id="intro">
+    <h2>개요</h2>
+    <p>이 프로그램은 단독 실행되는 <strong>워커(worker)</strong>다. 스스로 일을 만들지 않고, 다음 사이클을 무한 반복한다.</p>
+    <ol>
+      <li>API 서버에 <code>/init</code> 요청 → 어느 NATS 큐를 구독할지 안내받음</li>
+      <li>큐에서 메시지 1건 수신 (메시지 = "jobId 번 작업을 하라")</li>
+      <li>API에서 작업 상세 조회 → ffmpeg 실행 → 썸네일/카탈로그 생성</li>
+      <li>결과를 API에 보고 → 큐 메시지 ACK → 1번 큐로 복귀</li>
+    </ol>
+    <div class="note">
+      <span class="tag">핵심</span>
+      에이전트는 <strong>상태를 거의 갖지 않는다</strong>. 모든 작업 정보는 API에서 받고, 진행 중 작업 1건만 <code>state.json</code>에 기록한다 — 크래시 복구용이다.
+    </div>
+  </section>
+
+  <!-- ───────── 기술 스택 ───────── -->
+  <section id="stack">
+    <h2>기술 스택</h2>
+    <table>
+      <tr><th>영역</th><th>선택</th><th>비고</th></tr>
+      <tr><td>언어</td><td><code>Go 1.25</code></td><td>단일 바이너리 배포</td></tr>
+      <tr><td>메시지 큐</td><td><code>NATS JetStream</code></td><td>nats.go v1.51 — 영속 스트림 + 컨슈머</td></tr>
+      <tr><td>트랜스코딩</td><td><code>ffmpeg</code> / <code>ffprobe</code></td><td>외부 프로세스로 호출</td></tr>
+      <tr><td>API 통신</td><td>표준 <code>net/http</code></td><td>JSON, 재시도 + 백오프 내장</td></tr>
+      <tr><td>로깅</td><td><code>log/slog</code></td><td>JSON 핸들러 + 일자별 로테이션</td></tr>
+      <tr><td>배포</td><td>Docker / systemd</td><td><code>publish/</code> 참고</td></tr>
+    </table>
+  </section>
+
+  <!-- ───────── 아키텍처 ───────── -->
+  <section id="arch">
+    <h2>전체 아키텍처</h2>
+    <p>에이전트가 외부 시스템과 어떻게 연결되는지. 파란 실선은 작업 흐름, 점선은 데이터 입출력이다.</p>
+    <div class="figure">
+      <svg viewBox="0 0 760 380" xmlns="http://www.w3.org/2000/svg" font-family="monospace">
+        <defs>
+          <marker id="ah" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+            <path d="M0,0 L9,4.5 L0,9 Z" fill="#4fc3f7"/>
+          </marker>
+          <marker id="ah2" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+            <path d="M0,0 L9,4.5 L0,9 Z" fill="#8b97a8"/>
+          </marker>
+        </defs>
+
+        <!-- 웹/API 서버 -->
+        <rect x="40" y="30" width="170" height="80" rx="10" fill="#1c2230" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="125" y="60" fill="#a78bfa" font-size="14" text-anchor="middle" font-weight="bold">웹 / API 서버</text>
+        <text x="125" y="80" fill="#8b97a8" font-size="10" text-anchor="middle">작업 할당 · DB</text>
+        <text x="125" y="95" fill="#8b97a8" font-size="10" text-anchor="middle">/init /jobs /update</text>
+
+        <!-- NATS -->
+        <rect x="40" y="260" width="170" height="80" rx="10" fill="#1c2230" stroke="#5ddf8f" stroke-width="1.5"/>
+        <text x="125" y="290" fill="#5ddf8f" font-size="14" text-anchor="middle" font-weight="bold">NATS JetStream</text>
+        <text x="125" y="310" fill="#8b97a8" font-size="10" text-anchor="middle">작업 메시지 큐</text>
+        <text x="125" y="325" fill="#8b97a8" font-size="10" text-anchor="middle">영속 스트림</text>
+
+        <!-- 에이전트 (중앙) -->
+        <rect x="300" y="120" width="200" height="140" rx="12" fill="#161b22" stroke="#4fc3f7" stroke-width="2.5"/>
+        <text x="400" y="150" fill="#4fc3f7" font-size="15" text-anchor="middle" font-weight="bold">트랜스코딩</text>
+        <text x="400" y="170" fill="#4fc3f7" font-size="15" text-anchor="middle" font-weight="bold">에이전트</text>
+        <text x="400" y="198" fill="#8b97a8" font-size="10" text-anchor="middle">메인 루프</text>
+        <rect x="330" y="210" width="140" height="34" rx="6" fill="#1c2230" stroke="#2d3343"/>
+        <text x="400" y="231" fill="#d6dde7" font-size="10" text-anchor="middle">job.Process()</text>
+
+        <!-- ffmpeg -->
+        <rect x="580" y="50" width="150" height="70" rx="10" fill="#1c2230" stroke="#f5c451" stroke-width="1.5"/>
+        <text x="655" y="80" fill="#f5c451" font-size="14" text-anchor="middle" font-weight="bold">ffmpeg</text>
+        <text x="655" y="100" fill="#8b97a8" font-size="10" text-anchor="middle">ffprobe · 인코딩</text>
+
+        <!-- 스토리지 -->
+        <rect x="580" y="265" width="150" height="70" rx="10" fill="#1c2230" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="655" y="295" fill="#a78bfa" font-size="14" text-anchor="middle" font-weight="bold">파일 스토리지</text>
+        <text x="655" y="315" fill="#8b97a8" font-size="10" text-anchor="middle">원본 · 결과물</text>
+
+        <!-- 화살표: API <-> agent -->
+        <line x1="210" y1="70" x2="298" y2="150" stroke="#4fc3f7" stroke-width="2" marker-end="url(#ah)" class="flow-line"/>
+        <text x="232" y="100" fill="#4fc3f7" font-size="9">init/조회/보고</text>
+
+        <!-- NATS -> agent -->
+        <line x1="210" y1="300" x2="298" y2="230" stroke="#4fc3f7" stroke-width="2" marker-end="url(#ah)" class="flow-line"/>
+        <text x="222" y="278" fill="#4fc3f7" font-size="9">메시지 수신</text>
+
+        <!-- agent -> ffmpeg -->
+        <line x1="500" y1="150" x2="578" y2="100" stroke="#8b97a8" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ah2)"/>
+        <text x="512" y="118" fill="#8b97a8" font-size="9">프로세스 실행</text>
+
+        <!-- ffmpeg <-> storage -->
+        <line x1="655" y1="120" x2="655" y2="263" stroke="#8b97a8" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ah2)"/>
+        <text x="664" y="195" fill="#8b97a8" font-size="9">읽기/쓰기</text>
+
+        <!-- agent -> storage (probe/stat) -->
+        <line x1="500" y1="240" x2="578" y2="295" stroke="#8b97a8" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ah2)"/>
+      </svg>
+      <div class="caption">에이전트는 API(제어)·NATS(작업 분배)·ffmpeg(연산)·스토리지(파일)의 4개 외부 시스템을 묶는 허브다.</div>
+    </div>
+  </section>
+
+  <!-- ───────── 모듈 지도 ───────── -->
+  <section id="modules">
+    <h2>모듈 지도</h2>
+    <p><code>internal/</code> 아래 패키지별 책임. 위에서 아래로 호출 의존성이 흐른다.</p>
+    <table>
+      <tr><th>패키지</th><th>파일</th><th>책임</th></tr>
+      <tr><td><code>cmd/agent</code></td><td>main.go</td><td>조립(wiring) · 메인 루프 · 종료 시그널 처리</td></tr>
+      <tr><td><code>config</code></td><td>config.go</td><td>환경변수 → <code>Config</code> 구조체 로드 · 기본값</td></tr>
+      <tr><td><code>api</code></td><td>client.go, types.go</td><td>HTTP 클라이언트(재시도/백오프) · 요청·응답 DTO</td></tr>
+      <tr><td><code>queue</code></td><td>nats.go, queue.go</td><td>NATS JetStream 컨슈머 · <code>Message</code>/<code>Consumer</code> 인터페이스</td></tr>
+      <tr><td><code>job</code></td><td>runner.go</td><td><strong>오케스트레이션</strong> — 한 작업의 전체 처리 절차</td></tr>
+      <tr><td><code>ffmpeg</code></td><td>builder.go, runner.go, probe.go, thumb.go</td><td>ffmpeg 인자 조립 · 실행 · 진행률 파싱 · 썸네일/카탈로그</td></tr>
+      <tr><td><code>recovery</code></td><td>state.go</td><td>진행 중 작업 1건을 디스크에 원자적 저장(크래시 복구)</td></tr>
+      <tr><td><code>logging</code></td><td>rotator.go</td><td>일자별 로그 파일 로테이션 · 오래된 파일 정리</td></tr>
+      <tr><td><code>util</code></td><td>strs.go</td><td>문자열 보조(<code>Truncate</code>, <code>LastLine</code>)</td></tr>
+    </table>
+    <div class="note">
+      <span class="tag">설계</span>
+      <code>queue</code>는 인터페이스(<code>Message</code>, <code>Consumer</code>)로 추상화돼 있다. 지금 구현체는 NATS 하나지만, <code>job.Runner</code>는 인터페이스에만 의존하므로 다른 큐로 교체 가능하다.
+    </div>
+  </section>
+
+  <!-- ───────── 생명주기 ───────── -->
+  <section id="lifecycle">
+    <h2>에이전트 생명주기 — 기동</h2>
+    <p><code>main.go</code>의 <code>run()</code> 함수가 수행하는 기동 절차. 메인 루프 진입 전까지 한 번만 실행된다.</p>
+
+    <div class="steps">
+      <div class="step">
+        <h4>설정 로드</h4>
+        <span class="file">config.Load()</span>
+        <p>환경변수를 읽는다. <code>AGENT_NAME</code>·<code>API_ENDPOINT_URL</code>은 필수 — 없으면 즉시 종료. <code>ffmpeg</code> 경로 미지정 시 실행파일과 같은 디렉터리에서 찾는다.</p>
+      </div>
+      <div class="step">
+        <h4>로거 구성</h4>
+        <span class="file">setupLogger()</span>
+        <p>stdout + 파일에 동시 출력(<code>io.MultiWriter</code>). 파일 쪽은 <code>DailyRotator</code>로 자정마다 자동 분할.</p>
+      </div>
+      <div class="step">
+        <h4>이전 상태 복원</h4>
+        <span class="file">recovery.Store.Load()</span>
+        <p><code>state.json</code>을 읽는다. 값이 있으면 = 직전에 처리 중이던 작업이 있었다(= 비정상 종료). 이 힌트를 <code>/init</code>에 동봉한다.</p>
+      </div>
+      <div class="step">
+        <h4>API /init 호출</h4>
+        <span class="file">api.Client.Init()</span>
+        <p>서버가 <strong>구독할 NATS 큐 정보</strong>와 <strong>복구 안내</strong>를 응답한다. 직전 작업이 있었다면 서버가 그 작업을 fail로 마감해준다.</p>
+      </div>
+      <div class="step">
+        <h4>NATS 컨슈머 연결</h4>
+        <span class="file">queue.NewNATSConsumer()</span>
+        <p><code>/init</code>이 알려준 스트림·컨슈머에 바인딩. 재연결 무한 재시도 설정.</p>
+      </div>
+      <div class="step">
+        <h4>러너 조립 → 메인 루프 진입</h4>
+        <span class="file">job.NewRunner() → for {}</span>
+        <p><code>ffmpeg.Runner</code>와 <code>job.Runner</code>를 만들어 의존성을 주입하고, 무한 루프로 들어간다.</p>
+      </div>
+    </div>
+
+    <div class="warn-box">
+      <span class="tag">종료</span>
+      <code>signal.NotifyContext</code>로 <code>SIGTERM</code>/<code>SIGINT</code>를 <code>ctx</code>에 연결한다. 신호가 오면 <code>ctx</code>가 취소되고, 루프와 실행 중인 ffmpeg가 정리된 뒤 깔끔히 종료된다(graceful shutdown).
+    </div>
+  </section>
+
+  <!-- ───────── 메인 루프 ───────── -->
+  <section id="mainloop">
+    <h2>메인 루프 상태</h2>
+    <p>기동이 끝나면 에이전트는 이 루프를 영원히 돈다. 각 화살표는 한 번의 반복(iteration)에서 일어날 수 있는 전이다.</p>
+
+    <div class="figure">
+      <svg viewBox="0 0 720 300" xmlns="http://www.w3.org/2000/svg" font-family="monospace">
+        <defs>
+          <marker id="m1" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+            <path d="M0,0 L9,4.5 L0,9 Z" fill="#4fc3f7"/>
+          </marker>
+        </defs>
+
+        <!-- ctx 체크 -->
+        <rect x="40" y="120" width="130" height="56" rx="8" fill="#1c2230" stroke="#4fc3f7" stroke-width="1.5"/>
+        <text x="105" y="145" fill="#fff" font-size="12" text-anchor="middle">ctx 취소?</text>
+        <text x="105" y="162" fill="#8b97a8" font-size="9" text-anchor="middle">ctx.Err()</text>
+
+        <!-- Next -->
+        <rect x="240" y="120" width="140" height="56" rx="8" fill="#1c2230" stroke="#4fc3f7" stroke-width="1.5"/>
+        <text x="310" y="143" fill="#fff" font-size="12" text-anchor="middle">메시지 대기</text>
+        <text x="310" y="160" fill="#8b97a8" font-size="9" text-anchor="middle">consumer.Next(5초)</text>
+
+        <!-- Process -->
+        <rect x="450" y="120" width="150" height="56" rx="8" fill="#1c2230" stroke="#5ddf8f" stroke-width="2"/>
+        <text x="525" y="143" fill="#5ddf8f" font-size="12" text-anchor="middle" font-weight="bold">작업 처리</text>
+        <text x="525" y="160" fill="#8b97a8" font-size="9" text-anchor="middle">jobRunner.Process()</text>
+
+        <!-- 종료 -->
+        <rect x="40" y="20" width="130" height="44" rx="8" fill="#2a1419" stroke="#f7768e" stroke-width="1.5"/>
+        <text x="105" y="47" fill="#f7768e" font-size="12" text-anchor="middle">return — 종료</text>
+
+        <!-- 화살표들 -->
+        <!-- ctx -> 종료 (취소됨) -->
+        <line x1="105" y1="120" x2="105" y2="66" stroke="#f7768e" stroke-width="1.8" marker-end="url(#m1)"/>
+        <text x="115" y="98" fill="#f7768e" font-size="9">예</text>
+
+        <!-- ctx -> Next (아니오) -->
+        <line x1="170" y1="148" x2="238" y2="148" stroke="#4fc3f7" stroke-width="2" marker-end="url(#m1)" class="flow-line"/>
+        <text x="185" y="140" fill="#8b97a8" font-size="9">아니오</text>
+
+        <!-- Next -> Process (메시지 있음) -->
+        <line x1="380" y1="148" x2="448" y2="148" stroke="#4fc3f7" stroke-width="2" marker-end="url(#m1)" class="flow-line"/>
+        <text x="392" y="140" fill="#5ddf8f" font-size="9">msg≠nil</text>
+
+        <!-- Next -> ctx (타임아웃/nil, 위로 우회) -->
+        <path d="M310,120 L310,90 L105,90 L105,118" fill="none" stroke="#8b97a8" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#m1)"/>
+        <text x="200" y="83" fill="#8b97a8" font-size="9">타임아웃 / msg=nil → 루프 처음으로</text>
+
+        <!-- Process -> ctx (아래로 우회) -->
+        <path d="M525,176 L525,250 L105,250 L105,178" fill="none" stroke="#4fc3f7" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#m1)" class="flow-line"/>
+        <text x="250" y="268" fill="#4fc3f7" font-size="9">처리 완료 → 다음 반복</text>
+      </svg>
+      <div class="caption">한 반복: ctx 확인 → 5초간 메시지 대기 → (있으면) 처리 → 처음으로. 메시지가 없어도(타임아웃) 루프는 계속 돈다.</div>
+    </div>
+
+    <div class="note">
+      <span class="tag">왜 5초?</span>
+      <code>Next</code>는 최대 5초만 블록된다. 무한 대기였다면 종료 신호(<code>ctx</code> 취소)를 늦게 알아챈다. 5초마다 깨어나 <code>ctx.Err()</code>를 확인하므로 종료 반응이 빠르다.
+    </div>
+  </section>
+
+  <!-- ───────── Job 처리 흐름 ───────── -->
+  <section id="jobflow">
+    <h2>Job 처리 흐름</h2>
+    <p><code>job.Process()</code>가 메시지 1건을 처리하는 전체 그림. 메시지 = <code>jobId</code> + <code>entryId</code> 두 값뿐이며, 나머지는 API로 채운다. 함수 코드 단위 해설은 → <a href="process.html">job.Process() 함수 상세</a>.</p>
+
+    <div class="figure">
+      <svg viewBox="0 0 720 430" xmlns="http://www.w3.org/2000/svg" font-family="monospace">
+        <defs>
+          <marker id="j1" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+            <path d="M0,0 L9,4.5 L0,9 Z" fill="#4fc3f7"/>
+          </marker>
+          <marker id="j2" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+            <path d="M0,0 L9,4.5 L0,9 Z" fill="#f7768e"/>
+          </marker>
+        </defs>
+
+        <!-- 정상 경로 박스들 (왼쪽 세로) -->
+        <g>
+          <rect x="60" y="20"  width="190" height="42" rx="7" fill="#1c2230" stroke="#4fc3f7"/>
+          <text x="155" y="46" fill="#fff" font-size="11" text-anchor="middle">state.json 저장 (복구점)</text>
+
+          <rect x="60" y="86" width="190" height="42" rx="7" fill="#1c2230" stroke="#4fc3f7"/>
+          <text x="155" y="112" fill="#fff" font-size="11" text-anchor="middle">GetJob — 작업 상세 조회</text>
+
+          <rect x="60" y="152" width="190" height="42" rx="7" fill="#1c2230" stroke="#f5c451"/>
+          <text x="155" y="172" fill="#f5c451" font-size="11" text-anchor="middle">큐 불일치 검사</text>
+          <text x="155" y="186" fill="#8b97a8" font-size="8.5" text-anchor="middle">entryId vs queueMessageId</text>
+
+          <rect x="60" y="218" width="190" height="42" rx="7" fill="#1c2230" stroke="#4fc3f7"/>
+          <text x="155" y="238" fill="#fff" font-size="11" text-anchor="middle">start 보고 (ffprobe)</text>
+          <text x="155" y="252" fill="#8b97a8" font-size="8.5" text-anchor="middle">원본 해상도·길이·용량</text>
+
+          <rect x="60" y="284" width="190" height="42" rx="7" fill="#1c2230" stroke="#5ddf8f" stroke-width="2"/>
+          <text x="155" y="304" fill="#5ddf8f" font-size="11" text-anchor="middle" font-weight="bold">ffmpeg 실행</text>
+          <text x="155" y="318" fill="#8b97a8" font-size="8.5" text-anchor="middle">+ 썸네일 · 카탈로그</text>
+
+          <rect x="60" y="350" width="190" height="42" rx="7" fill="#1c2230" stroke="#4fc3f7"/>
+          <text x="155" y="370" fill="#fff" font-size="11" text-anchor="middle">success 보고</text>
+          <text x="155" y="384" fill="#8b97a8" font-size="8.5" text-anchor="middle">결과 용량·해상도</text>
+        </g>
+
+        <!-- 정상 화살표 -->
+        <line x1="155" y1="62"  x2="155" y2="84"  stroke="#4fc3f7" stroke-width="2" marker-end="url(#j1)"/>
+        <line x1="155" y1="128" x2="155" y2="150" stroke="#4fc3f7" stroke-width="2" marker-end="url(#j1)"/>
+        <line x1="155" y1="194" x2="155" y2="216" stroke="#4fc3f7" stroke-width="2" marker-end="url(#j1)"/>
+        <line x1="155" y1="260" x2="155" y2="282" stroke="#4fc3f7" stroke-width="2" marker-end="url(#j1)"/>
+        <line x1="155" y1="326" x2="155" y2="348" stroke="#4fc3f7" stroke-width="2" marker-end="url(#j1)"/>
+
+        <!-- 종료 처리 (오른쪽) -->
+        <rect x="430" y="350" width="220" height="56" rx="8" fill="#11202b" stroke="#5ddf8f" stroke-width="1.5"/>
+        <text x="540" y="372" fill="#5ddf8f" font-size="12" text-anchor="middle" font-weight="bold">terminate()</text>
+        <text x="540" y="390" fill="#8b97a8" font-size="9" text-anchor="middle">msg.Ack() + state.json 비움</text>
+        <line x1="250" y1="371" x2="428" y2="378" stroke="#5ddf8f" stroke-width="2" marker-end="url(#j1)"/>
+
+        <!-- 실패/스킵 경로 (오른쪽 위) -->
+        <rect x="430" y="60" width="220" height="60" rx="8" fill="#2a1419" stroke="#f7768e" stroke-width="1.5"/>
+        <text x="540" y="84" fill="#f7768e" font-size="12" text-anchor="middle" font-weight="bold">실패 / 스킵</text>
+        <text x="540" y="102" fill="#8b97a8" font-size="9" text-anchor="middle">reportFail → fail 보고</text>
+        <text x="540" y="114" fill="#8b97a8" font-size="9" text-anchor="middle">또는 stale → ack &amp; skip</text>
+
+        <!-- 실패 화살표들 -->
+        <path d="M250,170 L420,150 L428,118" fill="none" stroke="#f7768e" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#j2)"/>
+        <path d="M250,300 L380,300 L380,130 L428,108" fill="none" stroke="#f7768e" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#j2)"/>
+        <text x="300" y="142" fill="#f7768e" font-size="8.5">불일치/오류</text>
+
+        <!-- 실패도 terminate로 -->
+        <path d="M540,120 L660,120 L660,348" fill="none" stroke="#8b97a8" stroke-width="1.4" stroke-dasharray="4 4" marker-end="url(#j1)"/>
+        <text x="600" y="240" fill="#8b97a8" font-size="8.5" transform="rotate(90 600 240)">실패도 ACK</text>
+
+        <!-- redeliver 박스 -->
+        <rect x="430" y="200" width="220" height="48" rx="8" fill="#2a2410" stroke="#f5c451" stroke-width="1.5"/>
+        <text x="540" y="221" fill="#f5c451" font-size="11" text-anchor="middle" font-weight="bold">return — ACK 안 함</text>
+        <text x="540" y="237" fill="#8b97a8" font-size="9" text-anchor="middle">큐가 나중에 재전달(redeliver)</text>
+        <path d="M250,107 L420,224" fill="none" stroke="#f5c451" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#j1)"/>
+        <text x="300" y="175" fill="#f5c451" font-size="8.5">일시 오류</text>
+      </svg>
+      <div class="caption">3가지 결말 — ① 성공: success 보고 후 ACK · ② 영구 실패/stale: fail 보고 후 ACK · ③ 일시 오류: ACK 없이 return → 큐 재전달.</div>
+    </div>
+
+    <div class="note">
+      <span class="tag">ACK 규칙</span>
+      <strong>"이 메시지를 다시 받을 필요가 있는가"</strong>로 결정한다. 성공·영구실패는 다시 받을 필요 없음 → <code>Ack()</code>. 네트워크 오류 등 일시적 문제는 다시 시도해야 함 → ACK 없이 <code>return</code>하면 NATS가 자동 재전달한다.
+    </div>
+  </section>
+
+  <!-- ───────── 단계별 상세 ───────── -->
+  <section id="jobstate">
+    <h2>Job 단계별 상세</h2>
+
+    <h3>① 복구점 저장</h3>
+    <p>처리 시작 직후 <code>{lastEntryId, lastJobId}</code>를 <code>state.json</code>에 쓴다. 처리 도중 크래시하면, 재기동 시 <code>/init</code>에 이 값을 넘겨 서버가 해당 작업을 fail 처리하게 한다. 처리가 끝나면(<code>terminate</code>) 파일을 비운다.</p>
+
+    <h3>② GetJob — 상세 조회</h3>
+    <p>메시지엔 <code>jobId</code>만 있다. <code>GetJob</code>으로 원본 경로·프로필·프리셋(해상도/코덱/비트레이트)·썸네일·카탈로그 설정을 모두 받아온다.</p>
+
+    <h3>③ 큐 불일치 검사</h3>
+    <p>수신한 <code>entryId</code>와 DB의 <code>queueMessageId</code>가 다를 수 있다(재작업 등). 이 처리는 까다로워 별도로 다룬다 → <a href="internals.html#mismatch">심화 문서의 큐 불일치 해결</a>.</p>
+
+    <h3>④ start 보고</h3>
+    <p><code>ffprobe</code>로 원본 메타데이터(해상도·길이·용량)를 추출해 API에 보고. ffprobe 실패 시 <code>os.Stat</code>으로 용량만이라도 확보(fallback).</p>
+    <div class="warn-box">
+      <span class="tag">stale 가드</span>
+      start 보고에 서버가 <code>skipped=true</code>로 답하면 = 이미 다른 에이전트가/재작업으로 처리됨. 즉시 ACK하고 종료한다.
+    </div>
+
+    <h3>⑤ ffmpeg 실행</h3>
+    <p>모든 프리셋(<code>details</code>)을 <code>SortOrder</code>로 정렬해 <strong>하나의 ffmpeg 호출</strong>로 다중 출력을 만든다. 진행률은 5초 간격으로 working 보고. 인자 조립은 → <a href="internals.html#builder">심화 문서</a>.</p>
+
+    <h3>⑥ success 보고</h3>
+    <p>프리셋별 결과 용량·해상도, 썸네일·카탈로그 결과를 묶어 success 보고. 썸네일/카탈로그가 실패해도 트랜스코딩 자체는 성공으로 본다(부분 실패는 <code>remarks</code>에 기록).</p>
+  </section>
+
+  <footer>
+    cast-transcoder-agent 코드 설명서 · 생성일 2026-05-18 · 이어서 → <a href="internals.html">ffmpeg &amp; 큐 심화</a>
+  </footer>
+</main>
+
+</body>
+</html>

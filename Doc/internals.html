@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>심화: ffmpeg &amp; 큐 — cast-transcoder-agent</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<aside class="sidebar">
+  <h1>cast-transcoder-agent</h1>
+  <div class="sub">심화 · ffmpeg &amp; 큐</div>
+  <nav>
+    <a class="page" href="index.html">← 개요 / 생명주기로</a>
+    <a class="section">ffmpeg</a>
+    <a href="#builder">인자 조립 (BuildJob)</a>
+    <a href="#aspect">화면비 3모드</a>
+    <a href="#codec">코덱 · GPU 매핑</a>
+    <a href="#progress">진행률 파싱</a>
+    <a class="section">NATS 큐</a>
+    <a href="#nats">큐 구조 · entryId</a>
+    <a href="#mismatch">큐 불일치 해결</a>
+    <a class="section">안정성</a>
+    <a href="#recovery">크래시 복구</a>
+    <a href="#rotation">로그 로테이션</a>
+  </nav>
+</aside>
+
+<main class="content">
+  <h1 class="title">심화 — ffmpeg &amp; 큐</h1>
+  <p class="lead">처음 보면 헷갈리는 네 부분을 그림으로 푼다 — 인자 조립, 화면비, 진행률 함정, 큐 불일치.</p>
+
+  <!-- ───────── BuildJob ───────── -->
+  <section id="builder">
+    <h2>ffmpeg 인자 조립 — BuildJob</h2>
+    <p><code>ffmpeg/builder.go</code>는 API가 준 프리셋 정보를 <strong>ffmpeg 명령행 인자 배열</strong>로 번역한다. 핵심 규칙: <strong>입력은 한 번, 출력은 여러 번</strong>.</p>
+
+    <div class="figure">
+      <svg viewBox="0 0 720 270" xmlns="http://www.w3.org/2000/svg" font-family="monospace">
+        <defs>
+          <marker id="b1" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+            <path d="M0,0 L9,4.5 L0,9 Z" fill="#4fc3f7"/>
+          </marker>
+        </defs>
+        <!-- 공통 입력부 -->
+        <rect x="30" y="100" width="180" height="70" rx="8" fill="#11202b" stroke="#4fc3f7" stroke-width="1.8"/>
+        <text x="120" y="125" fill="#4fc3f7" font-size="12" text-anchor="middle" font-weight="bold">공통 입력부</text>
+        <text x="120" y="143" fill="#8b97a8" font-size="9" text-anchor="middle">-y -progress pipe:1</text>
+        <text x="120" y="157" fill="#8b97a8" font-size="9" text-anchor="middle">-i 원본.mp4</text>
+
+        <!-- 출력 1 -->
+        <rect x="320" y="20" width="200" height="62" rx="8" fill="#1c2230" stroke="#5ddf8f"/>
+        <text x="420" y="42" fill="#5ddf8f" font-size="11" text-anchor="middle">출력 1 — 1080p</text>
+        <text x="420" y="58" fill="#8b97a8" font-size="8.5" text-anchor="middle">-vf scale… -c:v libx264</text>
+        <text x="420" y="71" fill="#8b97a8" font-size="8.5" text-anchor="middle">out_1080.mp4</text>
+
+        <!-- 출력 2 -->
+        <rect x="320" y="104" width="200" height="62" rx="8" fill="#1c2230" stroke="#5ddf8f"/>
+        <text x="420" y="126" fill="#5ddf8f" font-size="11" text-anchor="middle">출력 2 — 720p</text>
+        <text x="420" y="142" fill="#8b97a8" font-size="8.5" text-anchor="middle">-vf scale… -c:v libx264</text>
+        <text x="420" y="155" fill="#8b97a8" font-size="8.5" text-anchor="middle">out_720.mp4</text>
+
+        <!-- 출력 3 -->
+        <rect x="320" y="188" width="200" height="62" rx="8" fill="#1c2230" stroke="#5ddf8f"/>
+        <text x="420" y="210" fill="#5ddf8f" font-size="11" text-anchor="middle">출력 3 — 480p</text>
+        <text x="420" y="226" fill="#8b97a8" font-size="8.5" text-anchor="middle">-vf scale… -c:v libx264</text>
+        <text x="420" y="239" fill="#8b97a8" font-size="8.5" text-anchor="middle">out_480.mp4</text>
+
+        <line x1="210" y1="125" x2="318" y2="51"  stroke="#4fc3f7" stroke-width="1.8" marker-end="url(#b1)"/>
+        <line x1="210" y1="135" x2="318" y2="135" stroke="#4fc3f7" stroke-width="1.8" marker-end="url(#b1)"/>
+        <line x1="210" y1="145" x2="318" y2="219" stroke="#4fc3f7" stroke-width="1.8" marker-end="url(#b1)"/>
+
+        <!-- 합쳐진 명령 -->
+        <rect x="560" y="100" width="135" height="70" rx="8" fill="#0a0d12" stroke="#f5c451"/>
+        <text x="627" y="128" fill="#f5c451" font-size="11" text-anchor="middle">ffmpeg 1회</text>
+        <text x="627" y="145" fill="#8b97a8" font-size="8.5" text-anchor="middle">호출 = 디코딩</text>
+        <text x="627" y="157" fill="#8b97a8" font-size="8.5" text-anchor="middle">1번만 공유</text>
+        <line x1="520" y1="51"  x2="558" y2="120" stroke="#f5c451" stroke-width="1.4" stroke-dasharray="4 3"/>
+        <line x1="520" y1="135" x2="558" y2="135" stroke="#f5c451" stroke-width="1.4" stroke-dasharray="4 3"/>
+        <line x1="520" y1="219" x2="558" y2="150" stroke="#f5c451" stroke-width="1.4" stroke-dasharray="4 3"/>
+      </svg>
+      <div class="caption">프리셋이 3개여도 ffmpeg는 1번만 실행한다 — 원본 디코딩을 한 번만 하고 3개 출력을 동시에 인코딩하므로 효율적이다.</div>
+    </div>
+
+    <p>조립된 인자는 대략 이렇게 생긴다:</p>
+    <pre><code><span class="c-com"># 공통 입력부 (한 번)</span>
+ffmpeg -y -hide_banner -nostats -loglevel warning -progress pipe:1 -i 원본.mp4 \
+  <span class="c-com"># 출력 1 — 필터 → 코덱 → 포맷 → 출력경로 순으로 누적</span>
+  -vf <span class="c-str">"scale=1920:1080:force_original_aspect_ratio=decrease,pad=..."</span> \
+  -c:v libx264 -crf <span class="c-num">23</span> -preset medium -c:a aac -b:a 128k out_1080.mp4 \
+  <span class="c-com"># 출력 2, 3 ... 같은 패턴 반복</span>
+  -vf <span class="c-str">"scale=1280:720:..."</span> -c:v libx264 ... out_720.mp4</code></pre>
+
+    <div class="warn-box">
+      <span class="tag">제약</span>
+      <code>-noautorotate</code>는 <strong>입력 옵션</strong>이라 호출당 1개만 가능. 프리셋마다 회전 모드가 달라도 입력은 공유하므로, <strong>정렬상 첫 프리셋</strong>의 회전 모드를 입력 전체에 적용한다.
+    </div>
+
+    <h3>ExtraCommand 살균(sanitize)</h3>
+    <p>프리셋에 사용자 지정 추가 인자(<code>ExtraCommand</code>)가 올 수 있다. 그대로 붙이면 <code>-i</code>·<code>-c:v</code> 같은 핵심 인자가 중복·충돌할 위험이 있다. <code>sanitizeExtraArgs</code>가 차단 목록에 든 옵션(과 그 값)을 제거한다.</p>
+    <pre><code><span class="c-com">// 값을 따라오는 옵션은 다음 토큰까지 같이 버린다</span>
+<span class="c-key">if</span> blockedExtraKeyed[key] {   <span class="c-com">// 예: -i, -c:v, -vf ...</span>
+    skipNext = <span class="c-key">true</span>          <span class="c-com">// 이 토큰 + 다음 토큰(값) 둘 다 제거</span>
+    <span class="c-key">continue</span>
+}</code></pre>
+  </section>
+
+  <!-- ───────── 화면비 ───────── -->
+  <section id="aspect">
+    <h2>화면비 3모드 — fit / fill / stretch</h2>
+    <p>원본과 목표 해상도의 <strong>가로세로 비가 다를 때</strong> 어떻게 맞출지. <code>buildVideoFilter()</code>가 <code>AspectRatioMode</code>에 따라 다른 필터를 생성한다. 아래는 <strong>가로 원본(16:9)</strong>을 <strong>세로 프리셋(9:16)</strong>에 넣는 예다.</p>
+
+    <div class="figure">
+      <svg viewBox="0 0 660 280" xmlns="http://www.w3.org/2000/svg" font-family="monospace">
+        <!-- 원본 -->
+        <text x="95" y="20" fill="#8b97a8" font-size="11" text-anchor="middle">원본 16:9</text>
+        <rect x="20" y="95" width="150" height="84" fill="#243044" stroke="#a78bfa" stroke-width="1.5"/>
+        <circle cx="95" cy="137" r="30" fill="none" stroke="#5ddf8f" stroke-width="3"/>
+        <circle cx="85" cy="130" r="4" fill="#5ddf8f"/>
+        <circle cx="105" cy="130" r="4" fill="#5ddf8f"/>
+        <path d="M83,148 Q95,156 107,148" fill="none" stroke="#5ddf8f" stroke-width="3"/>
+        <text x="95" y="200" fill="#8b97a8" font-size="9" text-anchor="middle">동그란 얼굴 = 비율 기준</text>
+
+        <!-- 화살표 -->
+        <text x="215" y="142" fill="#4fc3f7" font-size="20">→</text>
+
+        <!-- fit -->
+        <text x="300" y="20" fill="#5ddf8f" font-size="12" text-anchor="middle" font-weight="bold">fit (기본)</text>
+        <rect x="265" y="40" width="70" height="124" fill="#0a0d12" stroke="#5ddf8f" stroke-width="2"/>
+        <!-- 레터박스: 이미지 70x39 중앙 -->
+        <rect x="265" y="83" width="70" height="39" fill="#243044"/>
+        <circle cx="300" cy="102" r="14" fill="none" stroke="#5ddf8f" stroke-width="2"/>
+        <circle cx="295" cy="99" r="2" fill="#5ddf8f"/>
+        <circle cx="305" cy="99" r="2" fill="#5ddf8f"/>
+        <path d="M294,107 Q300,111 306,107" fill="none" stroke="#5ddf8f" stroke-width="2"/>
+        <text x="300" y="185" fill="#8b97a8" font-size="8.5" text-anchor="middle">전체 보존 · 검은 여백</text>
+        <text x="300" y="198" fill="#8b97a8" font-size="8.5" text-anchor="middle">얼굴 = 원형 유지</text>
+
+        <!-- fill -->
+        <text x="420" y="20" fill="#f5c451" font-size="12" text-anchor="middle" font-weight="bold">fill</text>
+        <rect x="385" y="40" width="70" height="124" fill="#243044" stroke="#f5c451" stroke-width="2"/>
+        <!-- 크롭: 이미지가 프레임 채우고 좌우 잘림. 얼굴 원형 유지하지만 일부 화면밖 -->
+        <circle cx="420" cy="102" r="46" fill="none" stroke="#5ddf8f" stroke-width="3"/>
+        <circle cx="408" cy="92" r="5" fill="#5ddf8f"/>
+        <circle cx="432" cy="92" r="5" fill="#5ddf8f"/>
+        <path d="M405,118 Q420,128 435,118" fill="none" stroke="#5ddf8f" stroke-width="3"/>
+        <rect x="385" y="40" width="70" height="124" fill="none" stroke="#f5c451" stroke-width="2"/>
+        <text x="420" y="185" fill="#8b97a8" font-size="8.5" text-anchor="middle">프레임 꽉 채움 · 가장자리 잘림</text>
+        <text x="420" y="198" fill="#8b97a8" font-size="8.5" text-anchor="middle">얼굴 = 원형 유지</text>
+
+        <!-- stretch -->
+        <text x="540" y="20" fill="#f7768e" font-size="12" text-anchor="middle" font-weight="bold">stretch</text>
+        <rect x="505" y="40" width="70" height="124" fill="#243044" stroke="#f7768e" stroke-width="2"/>
+        <!-- 왜곡: 얼굴이 세로로 늘어난 타원 -->
+        <ellipse cx="540" cy="102" rx="22" ry="40" fill="none" stroke="#f7768e" stroke-width="3"/>
+        <circle cx="532" cy="88" r="3.5" fill="#f7768e"/>
+        <circle cx="548" cy="88" r="3.5" fill="#f7768e"/>
+        <path d="M531,118 Q540,128 549,118" fill="none" stroke="#f7768e" stroke-width="3"/>
+        <text x="540" y="185" fill="#8b97a8" font-size="8.5" text-anchor="middle">강제로 늘림 · 비율 깨짐</text>
+        <text x="540" y="198" fill="#f7768e" font-size="8.5" text-anchor="middle">얼굴 = 찌그러진 타원</text>
+      </svg>
+      <div class="caption">초록 동그란 얼굴이 어떻게 변하는지 보면 차이가 명확하다 — fit·fill은 원형 유지, stretch만 타원으로 찌그러진다.</div>
+    </div>
+
+    <table>
+      <tr><th>모드</th><th>ffmpeg 필터</th><th>특징</th></tr>
+      <tr>
+        <td><code>fit</code> (기본)</td>
+        <td><code>scale=…force_original_aspect_ratio=decrease</code> + <code>pad</code></td>
+        <td>전체 화면 보존, 남는 곳은 검은 여백(레터박스)</td>
+      </tr>
+      <tr>
+        <td><code>fill</code></td>
+        <td><code>scale=…force_original_aspect_ratio=increase</code> + <code>crop</code></td>
+        <td>프레임을 꽉 채우되 넘치는 가장자리는 잘림</td>
+      </tr>
+      <tr>
+        <td><code>stretch</code></td>
+        <td><code>scale=W:H</code> (비율 무시)</td>
+        <td>목표 해상도에 강제로 늘림 — 화면이 찌그러짐</td>
+      </tr>
+    </table>
+    <div class="note">
+      <span class="tag">우선순위</span>
+      모드는 3곳에서 올 수 있다. <strong>프리셋 항목별 설정 &gt; 에이전트 환경변수 기본값</strong> 순으로 덮어쓴다. <code>회전(force)</code> 필터가 있으면 <code>scale</code>보다 앞에 붙는다.
+    </div>
+  </section>
+
+  <!-- ───────── 코덱 ───────── -->
+  <section id="codec">
+    <h2>코덱 · GPU 매핑</h2>
+    <p>API는 추상적 코덱명(<code>h264</code>, <code>h265</code>)을 준다. <code>mapVideoCodec()</code>이 GPU 사용 여부에 따라 실제 ffmpeg 인코더명으로 번역한다.</p>
+    <table>
+      <tr><th>API 값</th><th>CPU (<code>GpuYn≠Y</code>)</th><th>GPU (<code>GpuYn=Y</code>)</th></tr>
+      <tr><td><code>h264</code> / <code>avc</code></td><td><code>libx264</code></td><td><code>h264_nvenc</code></td></tr>
+      <tr><td><code>h265</code> / <code>hevc</code></td><td><code>libx265</code></td><td><code>hevc_nvenc</code></td></tr>
+    </table>
+
+    <h3>인코딩 방식 2가지</h3>
+    <ul>
+      <li><strong>quality</strong> — <code>CRF</code> 값 기준. 화질 목표 고정, 용량은 변동. GPU는 <code>-cq</code>, CPU는 <code>-crf</code>.</li>
+      <li><strong>bitrate</strong> — 비트레이트 목표. <code>-b:v -maxrate -bufsize</code>. <code>bufsize</code>는 <code>doubleBitrate()</code>로 비트레이트의 2배(<code>"5M"→"10M"</code>).</li>
+    </ul>
+    <div class="warn-box">
+      <span class="tag">GPU 보정</span>
+      CPU 프리셋명(<code>fast</code>, <code>slow</code>…)은 NVENC가 모른다. <code>mapNvencPreset()</code>이 <code>p1</code>~<code>p7</code>로 번역한다. HEVC는 <code>profile</code>/<code>level</code> 인자를 빼고 <code>-tag:v hvc1</code>을 붙인다(애플 호환).
+    </div>
+  </section>
+
+  <!-- ───────── 진행률 ───────── -->
+  <section id="progress">
+    <h2>진행률 파싱 — <code>out_time_us</code>의 함정</h2>
+    <p>ffmpeg는 <code>-progress pipe:1</code> 옵션으로 진행 상황을 stdout에 줄줄이 흘린다. <code>runner.go</code>의 <code>parseProgress()</code>가 이를 읽어 <code>퍼센트 = 처리시각 ÷ 전체길이</code>로 환산한다.</p>
+
+    <div class="bug-box">
+      <span class="tag">실제 버그</span>
+      <strong>커밋 <code>7a428a4</code> — "out_time_ms 마이크로초 오해로 진행률 폭증 수정"</strong><br>
+      ffmpeg가 출력하는 <code>out_time_ms</code>는 <strong>이름과 달리 밀리초(ms)가 아니라 마이크로초(μs)</strong>다. ms로 착각하고 1000을 곱하면 진행률이 100배 폭증한다.
+    </div>
+
+    <div class="figure">
+      <svg viewBox="0 0 680 220" xmlns="http://www.w3.org/2000/svg" font-family="monospace">
+        <!-- ffmpeg 출력 라인 -->
+        <rect x="40" y="20" width="600" height="40" rx="6" fill="#0a0d12" stroke="#2d3343"/>
+        <text x="55" y="45" fill="#8b97a8" font-size="12">ffmpeg stdout:  </text>
+        <text x="185" y="45" fill="#e6c07b" font-size="13" font-weight="bold">out_time_ms=1000000</text>
+        <text x="430" y="45" fill="#8b97a8" font-size="11">  ← "1초 처리됨" 을 의미</text>
+
+        <!-- 잘못된 해석 -->
+        <rect x="40" y="90" width="290" height="90" rx="8" fill="#2a1419" stroke="#f7768e" stroke-width="1.5"/>
+        <text x="185" y="112" fill="#f7768e" font-size="11" text-anchor="middle" font-weight="bold">✗ ms로 착각</text>
+        <text x="185" y="132" fill="#d6dde7" font-size="10" text-anchor="middle">1000000 ms = 1000초</text>
+        <text x="185" y="150" fill="#d6dde7" font-size="10" text-anchor="middle">전체가 100초라면…</text>
+        <text x="185" y="170" fill="#f7768e" font-size="13" text-anchor="middle" font-weight="bold">진행률 = 1000% 폭증</text>
+
+        <!-- 올바른 해석 -->
+        <rect x="350" y="90" width="290" height="90" rx="8" fill="#11202b" stroke="#5ddf8f" stroke-width="1.5"/>
+        <text x="495" y="112" fill="#5ddf8f" font-size="11" text-anchor="middle" font-weight="bold">✓ μs로 정확히</text>
+        <text x="495" y="132" fill="#d6dde7" font-size="10" text-anchor="middle">1000000 μs = 1초</text>
+        <text x="495" y="150" fill="#d6dde7" font-size="10" text-anchor="middle">전체가 100초라면…</text>
+        <text x="495" y="170" fill="#5ddf8f" font-size="13" text-anchor="middle" font-weight="bold">진행률 = 1% 정상</text>
+      </svg>
+      <div class="caption">같은 숫자 <code>1000000</code>을 ms로 읽으면 1000초, μs로 읽으면 1초 — 1000배 차이가 그대로 진행률에 반영된다.</div>
+    </div>
+
+    <p>진행률 바로 비교하면:</p>
+    <div class="legend">
+      <span><span class="dot" style="background:#f7768e"></span>버그: ms 착각 (totalUs와 단위 불일치 → 폭증)</span>
+      <span><span class="dot" style="background:#5ddf8f"></span>수정: μs 그대로 사용</span>
+    </div>
+    <div class="progress-demo">
+      <div class="progress-track"><div class="progress-fill bad" style="width:100%">9900% ✗</div></div>
+    </div>
+    <div class="progress-demo">
+      <div class="progress-track"><div class="progress-fill good" style="width:33%">33% ✓</div></div>
+    </div>
+
+    <p>수정된 코드. <code>out_time_us</code>와 <code>out_time_ms</code> <strong>둘 다 마이크로초</strong>로 취급한다:</p>
+    <pre><code><span class="c-key">if</span> key != <span class="c-str">"out_time_us"</span> &amp;&amp; key != <span class="c-str">"out_time_ms"</span> {
+    <span class="c-key">continue</span>
+}
+<span class="c-com">// ffmpeg는 out_time_us와 out_time_ms를 모두 마이크로초로 출력한다</span>
+<span class="c-com">// (out_time_ms는 이름과 달리 ms가 아님). 따라서 단위 변환 없이 사용.</span>
+us, err := strconv.ParseInt(val, <span class="c-num">10</span>, <span class="c-num">64</span>)
+<span class="c-com">// ...</span>
+percent := max(<span class="c-num">0</span>, min(<span class="c-num">99</span>, <span class="c-fn">int</span>(us*<span class="c-num">100</span>/totalUs)))</code></pre>
+
+    <div class="note">
+      <span class="tag">상한 99%</span>
+      퍼센트는 <code>min(99, …)</code>로 막는다. 100%는 ffmpeg가 실제로 종료(exit 0)했을 때만 success 보고에서 찍는다 — "거의 다 됐다"와 "끝났다"를 구분하기 위함이다.
+    </div>
+
+    <h3>보고 빈도 조절</h3>
+    <p>ffmpeg는 진행률을 초당 수십 번 흘린다. 그대로 API에 보내면 폭주한다. <code>makeProgressCallback()</code>이 두 가지로 거른다 — ① 퍼센트가 <strong>실제로 올라갔을 때만</strong>, ② 마지막 보고 후 <strong><code>workingInterval</code>(기본 5초)이 지났을 때만</strong>.</p>
+  </section>
+
+  <!-- ───────── NATS ───────── -->
+  <section id="nats">
+    <h2>NATS 큐 구조 · entryId의 정체</h2>
+    <p>작업 메시지는 NATS JetStream <strong>스트림</strong>에 영속 저장된다. 에이전트는 <strong>컨슈머</strong>로 한 건씩 <code>Fetch(1)</code>한다.</p>
+    <p>메시지 본문(payload)에는 <code>jobId</code>만 들어있다. 그런데 코드 곳곳에 나오는 <code>entryId</code>는 어디서 올까?</p>
+    <pre><code><span class="c-com">// nats.go — parseMessage()</span>
+<span class="c-com">// entryId = NATS 스트림 시퀀스 번호 (메시지마다 1씩 증가하는 정수)</span>
+entryID := strconv.FormatUint(md.Sequence.Stream, <span class="c-num">10</span>)</code></pre>
+    <div class="note">
+      <span class="tag">핵심</span>
+      <code>entryId</code>는 <strong>스트림 시퀀스 번호</strong> — 메시지가 큐에 들어온 순서다. "<strong>큰 번호 = 더 나중 메시지</strong>"라는 성질이 다음 절(큐 불일치 해결)의 모든 판단 근거가 된다.
+    </div>
+    <p><code>flexInt64</code> 타입도 알아둘 것 — 발행자가 <code>jobId</code>를 숫자(<code>3</code>) 또는 문자열(<code>"3"</code>) 아무거나 보낼 수 있어, 둘 다 받아주는 관대한 파서다.</p>
+  </section>
+
+  <!-- ───────── 큐 불일치 ───────── -->
+  <section id="mismatch">
+    <h2>큐 불일치 해결 — 가장 까다로운 부분</h2>
+    <p>같은 작업이 <strong>재작업(rework)</strong>되면 새 메시지가 큐에 다시 발행된다. 그래서 에이전트가 받은 <code>entryId</code>와 DB에 적힌 <code>queueMessageId</code>(= 그 작업의 <em>최신</em> 메시지 번호)가 어긋날 수 있다.</p>
+    <p><code>resolveQueueMismatch()</code>는 두 정수를 비교해 방향을 정한다:</p>
+
+    <div class="toggle-row">
+      <button class="toggle-btn active" data-s="A">케이스 A — 오래된 메시지 (skip)</button>
+      <button class="toggle-btn" data-s="B">케이스 B — 앞선 메시지 (대기)</button>
+    </div>
+
+    <!-- 케이스 A -->
+    <div class="scenario active" id="sc-A">
+      <div class="card">
+        <h4>받은 entryId &lt; DB queueMessageId</h4>
+        <p>내가 받은 메시지는 <strong>이미 재작업으로 대체된 옛날 메시지</strong>다. DB는 더 큰 번호(더 나중 메시지)를 보고 있다. → 이 메시지는 버린다: <strong>ACK하고 skip</strong>.</p>
+      </div>
+      <div class="figure">
+        <svg viewBox="0 0 660 230" xmlns="http://www.w3.org/2000/svg" font-family="monospace">
+          <!-- 타임라인 -->
+          <line x1="40" y1="120" x2="620" y2="120" stroke="#2d3343" stroke-width="2"/>
+          <text x="330" y="215" fill="#8b97a8" font-size="10" text-anchor="middle">큐 시퀀스(entryId) — 오른쪽이 더 나중</text>
+
+          <!-- 받은 메시지 (옛것) -->
+          <circle cx="180" cy="120" r="34" fill="#2a1419" stroke="#f7768e" stroke-width="2"/>
+          <text x="180" y="116" fill="#f7768e" font-size="13" text-anchor="middle" font-weight="bold">42</text>
+          <text x="180" y="132" fill="#8b97a8" font-size="8" text-anchor="middle">받은 entryId</text>
+          <text x="180" y="68" fill="#f7768e" font-size="10" text-anchor="middle">내가 받은 메시지</text>
+
+          <!-- DB가 보는 최신 -->
+          <circle cx="470" cy="120" r="34" fill="#11202b" stroke="#5ddf8f" stroke-width="2"/>
+          <text x="470" y="116" fill="#5ddf8f" font-size="13" text-anchor="middle" font-weight="bold">57</text>
+          <text x="470" y="132" fill="#8b97a8" font-size="8" text-anchor="middle">queueMessageId</text>
+          <text x="470" y="68" fill="#5ddf8f" font-size="10" text-anchor="middle">DB의 최신 (재작업)</text>
+
+          <!-- 비교 -->
+          <text x="325" y="125" fill="#f5c451" font-size="22" text-anchor="middle" font-weight="bold">&lt;</text>
+
+          <!-- 결론 -->
+          <rect x="200" y="160" width="260" height="38" rx="8" fill="#1c2230" stroke="#f7768e"/>
+          <text x="330" y="184" fill="#f7768e" font-size="11" text-anchor="middle" font-weight="bold">→ stale: ack &amp; skip (버림)</text>
+        </svg>
+        <div class="caption">42 &lt; 57 — 받은 건 헌 메시지. 처리하면 옛 작업 정의로 덮어쓰게 되므로 ACK만 하고 무시한다.</div>
+      </div>
+    </div>
+
+    <!-- 케이스 B -->
+    <div class="scenario" id="sc-B">
+      <div class="card">
+        <h4>받은 entryId &gt; DB queueMessageId</h4>
+        <p>웹이 <strong>재작업 메시지를 막 발행했지만 DB 커밋이 아직 안 끝난</strong> 찰나다. NATS가 DB보다 빨랐을 뿐, 내 메시지가 최신이 맞다. → DB가 따라잡을 때까지 <strong>최대 15초 재조회(polling)</strong> 후 진행.</p>
+      </div>
+      <div class="figure">
+        <svg viewBox="0 0 660 250" xmlns="http://www.w3.org/2000/svg" font-family="monospace">
+          <line x1="40" y1="110" x2="620" y2="110" stroke="#2d3343" stroke-width="2"/>
+
+          <!-- DB 현재 (뒤처짐) -->
+          <circle cx="200" cy="110" r="32" fill="#2a2410" stroke="#f5c451" stroke-width="2"/>
+          <text x="200" y="106" fill="#f5c451" font-size="13" text-anchor="middle" font-weight="bold">57</text>
+          <text x="200" y="122" fill="#8b97a8" font-size="8" text-anchor="middle">DB (커밋 전)</text>
+
+          <!-- 받은 메시지 (앞섬) -->
+          <circle cx="460" cy="110" r="32" fill="#11202b" stroke="#5ddf8f" stroke-width="2"/>
+          <text x="460" y="106" fill="#5ddf8f" font-size="13" text-anchor="middle" font-weight="bold">58</text>
+          <text x="460" y="126" fill="#8b97a8" font-size="8" text-anchor="middle">받은 entryId</text>
+
+          <text x="330" y="115" fill="#f5c451" font-size="20" text-anchor="middle" font-weight="bold">&gt;</text>
+
+          <!-- 재조회 화살표 (애니메이션) -->
+          <path id="pollPath" d="M200,80 Q330,30 460,80" fill="none" stroke="#4fc3f7" stroke-width="1.5" stroke-dasharray="5 4"/>
+          <text x="330" y="38" fill="#4fc3f7" font-size="9" text-anchor="middle">0.5초마다 GetJob 재조회 (최대 15초)</text>
+          <circle r="6" fill="#4fc3f7">
+            <animateMotion dur="2.2s" repeatCount="indefinite"
+              path="M200,80 Q330,30 460,80"/>
+          </circle>
+
+          <!-- 결론들 -->
+          <rect x="70" y="165" width="240" height="58" rx="8" fill="#1c2230" stroke="#5ddf8f"/>
+          <text x="190" y="188" fill="#5ddf8f" font-size="10" text-anchor="middle" font-weight="bold">DB가 58로 따라잡음</text>
+          <text x="190" y="206" fill="#8b97a8" font-size="9" text-anchor="middle">→ proceed (정상 진행)</text>
+
+          <rect x="350" y="165" width="240" height="58" rx="8" fill="#1c2230" stroke="#f5c451"/>
+          <text x="470" y="184" fill="#f5c451" font-size="10" text-anchor="middle" font-weight="bold">15초 내 안 따라잡음</text>
+          <text x="470" y="200" fill="#8b97a8" font-size="9" text-anchor="middle">→ 데드라인 도달 시 그냥 진행</text>
+          <text x="470" y="214" fill="#8b97a8" font-size="9" text-anchor="middle">더 큰 번호 발견 시 skip</text>
+        </svg>
+        <div class="caption">58 &gt; 57 — 내가 최신이지만 DB가 잠깐 뒤처졌다. 0.5초 간격으로 재조회하며 DB 커밋을 기다린다.</div>
+      </div>
+      <div class="bug-box">
+        <span class="tag">실제 버그</span>
+        <strong>커밋 <code>0b270c4</code> — "재작업 메시지를 stale로 오판해 폐기하던 버그 수정"</strong><br>
+        이 케이스 B를 빠뜨리면, DB 커밋이 느린 정상 재작업 메시지를 "오래된 메시지"로 오판해 ACK·폐기한다. 그 결과 재작업이 영영 처리되지 않는다. <code>&gt;</code>일 때 "대기 후 진행"을 추가해 해결했다.
+      </div>
+    </div>
+
+    <table>
+      <tr><th>비교</th><th>의미</th><th>처리 (<code>mismatchAction</code>)</th></tr>
+      <tr><td><code>entryId &lt; queueMessageId</code></td><td>재작업으로 대체된 옛 메시지</td><td><code>mismatchSkip</code> — ACK 후 종료</td></tr>
+      <tr><td><code>entryId &gt; queueMessageId</code></td><td>DB 커밋 전 (NATS가 더 빠름)</td><td>재조회 → <code>mismatchProceed</code></td></tr>
+      <tr><td>파싱 실패</td><td>시퀀스가 정수가 아님</td><td><code>mismatchSkip</code> — 안전하게 폐기</td></tr>
+    </table>
+  </section>
+
+  <!-- ───────── 복구 ───────── -->
+  <section id="recovery">
+    <h2>크래시 복구</h2>
+    <p>에이전트가 작업 도중 죽으면(전원 차단, OOM 등) 그 작업은 DB에서 "처리 중"으로 영원히 멈춘다. <code>recovery</code> 패키지가 이를 막는다.</p>
+
+    <div class="figure">
+      <svg viewBox="0 0 700 200" xmlns="http://www.w3.org/2000/svg" font-family="monospace">
+        <defs>
+          <marker id="r1" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+            <path d="M0,0 L9,4.5 L0,9 Z" fill="#4fc3f7"/>
+          </marker>
+        </defs>
+        <rect x="20" y="70" width="130" height="56" rx="8" fill="#1c2230" stroke="#4fc3f7"/>
+        <text x="85" y="94" fill="#fff" font-size="10" text-anchor="middle">작업 시작</text>
+        <text x="85" y="110" fill="#8b97a8" font-size="8" text-anchor="middle">state.json 기록</text>
+
+        <rect x="200" y="70" width="120" height="56" rx="8" fill="#2a1419" stroke="#f7768e"/>
+        <text x="260" y="94" fill="#f7768e" font-size="11" text-anchor="middle" font-weight="bold">💥 크래시</text>
+        <text x="260" y="110" fill="#8b97a8" font-size="8" text-anchor="middle">state.json 남음</text>
+
+        <rect x="370" y="70" width="140" height="56" rx="8" fill="#1c2230" stroke="#4fc3f7"/>
+        <text x="440" y="90" fill="#fff" font-size="10" text-anchor="middle">재기동 → Load()</text>
+        <text x="440" y="106" fill="#8b97a8" font-size="8" text-anchor="middle">힌트를 /init에 동봉</text>
+        <text x="440" y="118" fill="#8b97a8" font-size="8" text-anchor="middle">{entryId, jobId}</text>
+
+        <rect x="560" y="70" width="120" height="56" rx="8" fill="#11202b" stroke="#5ddf8f"/>
+        <text x="620" y="92" fill="#5ddf8f" font-size="10" text-anchor="middle" font-weight="bold">서버가 정리</text>
+        <text x="620" y="108" fill="#8b97a8" font-size="8" text-anchor="middle">직전 작업 fail 마감</text>
+
+        <line x1="150" y1="98" x2="198" y2="98" stroke="#f7768e" stroke-width="1.8" marker-end="url(#r1)"/>
+        <line x1="320" y1="98" x2="368" y2="98" stroke="#4fc3f7" stroke-width="1.8" marker-end="url(#r1)"/>
+        <line x1="510" y1="98" x2="558" y2="98" stroke="#4fc3f7" stroke-width="1.8" marker-end="url(#r1)"/>
+
+        <text x="350" y="165" fill="#8b97a8" font-size="9" text-anchor="middle">정상 종료 시엔 terminate()가 state.json을 비우므로, 파일에 값이 남아있다 = 비정상 종료의 증거</text>
+      </svg>
+      <div class="caption">state.json은 "지금 처리 중인 작업 1건"만 담는다. 값의 존재 자체가 크래시 신호다.</div>
+    </div>
+
+    <div class="note">
+      <span class="tag">원자적 쓰기</span>
+      <code>Store.Save()</code>는 임시 파일에 쓰고 → <code>fsync</code> → <code>rename</code>한다. <code>rename</code>은 OS가 원자적으로 보장하므로, 쓰는 도중 크래시해도 <code>state.json</code>이 반쯤 망가진 상태로 남지 않는다.
+    </div>
+  </section>
+
+  <!-- ───────── 로테이션 ───────── -->
+  <section id="rotation">
+    <h2>로그 로테이션</h2>
+    <p><code>DailyRotator</code>는 <code>io.Writer</code>다. 매 <code>Write</code>마다 오늘 날짜를 확인해, 날이 바뀌면 새 파일로 갈아탄다.</p>
+    <ul>
+      <li><strong>날짜별 파일</strong> — <code>agent.2026-05-18.log</code> 형식. 자정에 자동 분할(rollover).</li>
+      <li><strong>심볼릭 링크</strong> — <code>agent.log</code>가 항상 오늘 파일을 가리킨다(<code>tail -f</code> 편의용).</li>
+      <li><strong>자동 정리</strong> — 분할 때마다 <code>cleanup()</code>이 <code>LOG_MAX_AGE_DAYS</code>(기본 30일)보다 오래된 파일을 삭제. 백그라운드 고루틴으로 비동기 실행.</li>
+    </ul>
+    <div class="warn-box">
+      <span class="tag">기동 시 검증</span>
+      <code>setupLogger()</code>는 시작할 때 <code>rotator.Write(nil)</code>을 한 번 호출한다. 빈 쓰기지만 로그 파일을 실제로 열어보는 효과 — 디렉터리 권한 문제 등을 <strong>기동 즉시</strong> 발견하기 위함이다.
+    </div>
+  </section>
+
+  <footer>
+    cast-transcoder-agent 코드 설명서 · 생성일 2026-05-18 · ← <a href="index.html">개요 / 생명주기</a>
+  </footer>
+</main>
+
+<script>
+  document.querySelectorAll('.toggle-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var s = btn.getAttribute('data-s');
+      document.querySelectorAll('.toggle-btn').forEach(function (b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+      document.querySelectorAll('.scenario').forEach(function (sc) { sc.classList.remove('active'); });
+      document.getElementById('sc-' + s).classList.add('active');
+    });
+  });
+</script>
+
+</body>
+</html>

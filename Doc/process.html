@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>job.Process() — 함수 상세</title>
+<link rel="stylesheet" href="styles.css">
+<style>
+/* ── process.html 전용 스타일 ───────────────────────── */
+.sig-box {
+  background: #0a0d12;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: 8px;
+  padding: 16px 20px;
+  margin-bottom: 20px;
+  font-family: var(--mono);
+  font-size: 13.5px;
+  overflow-x: auto;
+}
+.sig-box .c-key { color: var(--accent2); }
+.sig-box .c-type { color: var(--ok); }
+.sig-box .c-fn { color: var(--accent); font-weight: 700; }
+
+/* 라인넘버 코드 블록 */
+.code-card { margin-bottom: 20px; }
+.code-card .code-head {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+  padding: 7px 14px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--fg-dim);
+  display: flex; justify-content: space-between;
+}
+.code-card .code-head .ln { color: var(--accent); }
+.code-card pre { border-radius: 0 0 8px 8px; margin-bottom: 0; }
+.hl { background: rgba(79,195,247,.12); display: block; margin: 0 -18px; padding: 0 18px; border-left: 2px solid var(--accent); }
+
+/* 단계 헤더 칩 */
+.phase-chip {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; border-radius: 50%;
+  background: var(--accent); color: #04141a;
+  font-family: var(--mono); font-weight: 700; font-size: 13px;
+  margin-right: 10px; vertical-align: middle;
+}
+
+/* 결정 매트릭스 강조 */
+.dt-ack    { color: var(--ok); font-weight: 700; }
+.dt-noack  { color: var(--warn); font-weight: 700; }
+.dt-fail   { color: var(--err); font-weight: 700; }
+
+/* 시퀀스 다이어그램 활성 펄스 */
+.life-label { font-weight: 700; }
+
+/* 결과 토글 시나리오 카드 */
+.outcome-card {
+  border-radius: 10px; padding: 18px 20px; font-size: 14px;
+  border: 1px solid var(--border);
+}
+.outcome-card.ok   { background: #11221a; border-color: var(--ok); }
+.outcome-card.warn { background: #2a2410; border-color: var(--warn); }
+.outcome-card.err  { background: #2a1419; border-color: var(--err); }
+.outcome-card h4 { font-size: 15px; margin-bottom: 8px; }
+.outcome-card.ok h4   { color: var(--ok); }
+.outcome-card.warn h4 { color: var(--warn); }
+.outcome-card.err h4  { color: var(--err); }
+.outcome-card .path-trace {
+  font-family: var(--mono); font-size: 12px; color: var(--fg-dim);
+  margin-top: 10px; line-height: 1.9;
+}
+
+.mini-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(200px,1fr)); gap: 14px; margin-bottom: 18px; }
+.mini-grid .card { margin-bottom: 0; }
+.mini-grid .card code { font-size: 11.5px; }
+
+/* helper 표 셀 */
+.helper-name { color: var(--accent); font-family: var(--mono); font-size: 12px; }
+</style>
+</head>
+<body>
+
+<aside class="sidebar">
+  <h1>cast-transcoder-agent</h1>
+  <div class="sub">job.Process() · 함수 상세</div>
+  <nav>
+    <a class="page" href="index.html">← 전체 설명서로</a>
+    <a class="section">job.Process()</a>
+    <a href="#summary">한눈에</a>
+    <a href="#signature">시그니처 · 반환 규약</a>
+    <a href="#sequence">실행 시퀀스 (애니메이션)</a>
+    <a class="section">단계별 코드</a>
+    <a href="#p1">① 식별 · 복구점</a>
+    <a href="#p2">② GetJob</a>
+    <a href="#p3">③ 큐 불일치 보정</a>
+    <a href="#p4">④ start 보고</a>
+    <a href="#p5">⑤ 출력 명세 조립</a>
+    <a href="#p6">⑥ ffmpeg 실행</a>
+    <a href="#p7">⑦ 썸네일 · 카탈로그</a>
+    <a href="#p8">⑧ success · ack</a>
+    <a class="section">정리</a>
+    <a href="#matrix">결정 매트릭스</a>
+    <a href="#outcomes">3가지 결말</a>
+    <a href="#helpers">협력 헬퍼</a>
+    <a class="page" href="internals.html">→ 심화: ffmpeg &amp; 큐</a>
+  </nav>
+</aside>
+
+<main class="content">
+  <h1 class="title"><code>job.Process()</code></h1>
+  <p class="lead">큐 메시지 1건을 받아 트랜스코딩 작업 전체를 처리하는 오케스트레이션 함수. <code>internal/job/runner.go:65</code></p>
+
+  <!-- ───────── 한눈에 ───────── -->
+  <section id="summary">
+    <h2>한눈에</h2>
+    <p>에이전트 메인 루프가 큐에서 메시지를 받을 때마다 호출하는 <strong>단일 진입점</strong>이다. 메시지에 든 정보는 <code>jobId</code>·<code>entryId</code> 두 값뿐 — 나머지 모든 작업 정보는 API에서 채운다.</p>
+    <div class="mini-grid">
+      <div class="card">
+        <h4>입력</h4>
+        <p style="font-size:13px;color:var(--fg-dim);margin:0">
+          <code>ctx</code> — 종료 신호 전파<br>
+          <code>msg</code> — <code>jobId</code> + <code>entryId</code>
+        </p>
+      </div>
+      <div class="card">
+        <h4>출력</h4>
+        <p style="font-size:13px;color:var(--fg-dim);margin:0">
+          반환값 <strong>없음</strong>. 결과는 <code>msg.Ack()</code> 호출 여부로만 전달.
+        </p>
+      </div>
+      <div class="card">
+        <h4>부수효과</h4>
+        <p style="font-size:13px;color:var(--fg-dim);margin:0">
+          state.json 쓰기/비움 · API 보고(start/working/success/fail) · ffmpeg 실행 · 파일 생성
+        </p>
+      </div>
+    </div>
+    <div class="note">
+      <span class="tag">핵심</span>
+      함수 전체가 <strong>"이 메시지를 ack 할 것인가"</strong> 하나의 결정을 향해 흐른다. ack 하면 큐에서 사라지고, ack 없이 <code>return</code> 하면 큐가 재전달한다.
+    </div>
+  </section>
+
+  <!-- ───────── 시그니처 ───────── -->
+  <section id="signature">
+    <h2>시그니처 · 반환 규약</h2>
+    <div class="sig-box">
+<span class="c-key">func</span> (r *<span class="c-type">Runner</span>) <span class="c-fn">Process</span>(ctx context.<span class="c-type">Context</span>, msg queue.<span class="c-type">Message</span>)
+    </div>
+    <p><code>error</code>를 반환하지 않는다. Go 함수치고 특이하지만 의도된 설계다 — 호출자(메인 루프)는 오류를 처리할 방법이 없고, 메시지의 운명은 큐 ack 프로토콜로만 정해지기 때문이다.</p>
+    <table>
+      <tr><th>상황</th><th>함수 동작</th><th>메시지 운명</th></tr>
+      <tr><td>정상 완료</td><td><code>terminate()</code> → <code>Ack()</code></td><td class="dt-ack">큐에서 제거</td></tr>
+      <tr><td>영구 실패 / stale</td><td><code>reportFail()</code> 후 <code>terminate()</code></td><td class="dt-ack">큐에서 제거</td></tr>
+      <tr><td>일시 오류 (네트워크 등)</td><td>그냥 <code>return</code> — ack 안 함</td><td class="dt-noack">큐가 재전달</td></tr>
+      <tr><td>종료 신호 (<code>ctx</code> 취소)</td><td>그냥 <code>return</code> — ack 안 함</td><td class="dt-noack">큐가 재전달</td></tr>
+    </table>
+    <div class="warn-box">
+      <span class="tag">불변식</span>
+      함수가 어느 경로로 끝나든 <strong>ack 하거나 / 재전달되도록 둔다</strong>. 메시지가 영영 사라지는(작업 누락) 경로는 없어야 한다.
+    </div>
+  </section>
+
+  <!-- ───────── 시퀀스 다이어그램 ───────── -->
+  <section id="sequence">
+    <h2>실행 시퀀스</h2>
+    <p>정상 경로(happy path)에서 <code>Process</code>가 외부 4개 시스템과 주고받는 순서. 파란 점이 한 사이클을 따라 흐른다.</p>
+
+    <div class="figure">
+      <svg viewBox="0 0 780 580" xmlns="http://www.w3.org/2000/svg" font-family="monospace">
+        <defs>
+          <marker id="s1" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+            <path d="M0,0 L9,4.5 L0,9 Z" fill="#4fc3f7"/>
+          </marker>
+          <marker id="s2" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+            <path d="M0,0 L8,4 L0,8 Z" fill="#8b97a8"/>
+          </marker>
+          <marker id="s3" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+            <path d="M0,0 L9,4.5 L0,9 Z" fill="#5ddf8f"/>
+          </marker>
+        </defs>
+
+        <!-- 액터 헤더 -->
+        <g font-size="11" text-anchor="middle">
+          <rect x="22" y="14" width="116" height="34" rx="7" fill="#1c2230" stroke="#5ddf8f"/>
+          <text x="80" y="35" fill="#5ddf8f" class="life-label">NATS 큐</text>
+          <rect x="232" y="14" width="136" height="34" rx="7" fill="#161b22" stroke="#4fc3f7" stroke-width="2"/>
+          <text x="300" y="35" fill="#4fc3f7" class="life-label">Process()</text>
+          <rect x="452" y="14" width="116" height="34" rx="7" fill="#1c2230" stroke="#a78bfa"/>
+          <text x="510" y="35" fill="#a78bfa" class="life-label">API 서버</text>
+          <rect x="640" y="14" width="116" height="34" rx="7" fill="#1c2230" stroke="#f5c451"/>
+          <text x="698" y="35" fill="#f5c451" class="life-label">ffmpeg</text>
+        </g>
+
+        <!-- 라이프라인 -->
+        <g stroke="#2d3343" stroke-width="1.5" stroke-dasharray="3 4">
+          <line x1="80"  y1="48" x2="80"  y2="556"/>
+          <line x1="300" y1="48" x2="300" y2="556"/>
+          <line x1="510" y1="48" x2="510" y2="556"/>
+          <line x1="698" y1="48" x2="698" y2="556"/>
+        </g>
+        <!-- Process 활성 막대 -->
+        <rect x="294" y="60" width="12" height="486" rx="3" fill="#1c2230" stroke="#4fc3f7"/>
+
+        <!-- ① 메시지 수신 -->
+        <line x1="80" y1="84" x2="292" y2="84" stroke="#4fc3f7" stroke-width="2" marker-end="url(#s1)" class="flow-line"/>
+        <text x="186" y="78" fill="#4fc3f7" font-size="9.5" text-anchor="middle">① 메시지 수신 (jobId, entryId)</text>
+
+        <!-- ② state.json self -->
+        <path d="M306,108 h40 v18 h-40" fill="none" stroke="#8b97a8" stroke-width="1.6" marker-end="url(#s2)"/>
+        <text x="352" y="113" fill="#8b97a8" font-size="9">② state.json 복구점 저장</text>
+
+        <!-- ③ GetJob -->
+        <line x1="306" y1="150" x2="508" y2="150" stroke="#4fc3f7" stroke-width="2" marker-end="url(#s1)" class="flow-line"/>
+        <text x="408" y="144" fill="#4fc3f7" font-size="9.5" text-anchor="middle">③ GetJob(jobID)</text>
+        <line x1="508" y1="174" x2="308" y2="174" stroke="#8b97a8" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#s2)"/>
+        <text x="408" y="188" fill="#8b97a8" font-size="9" text-anchor="middle">작업 상세 · 프로필 · 프리셋</text>
+
+        <!-- ④ start 보고 -->
+        <line x1="306" y1="222" x2="508" y2="222" stroke="#4fc3f7" stroke-width="2" marker-end="url(#s1)" class="flow-line"/>
+        <text x="408" y="216" fill="#4fc3f7" font-size="9.5" text-anchor="middle">④ Update(start) + ffprobe 메타</text>
+        <line x1="508" y1="246" x2="308" y2="246" stroke="#8b97a8" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#s2)"/>
+        <text x="408" y="260" fill="#8b97a8" font-size="9" text-anchor="middle">ok · 또는 skipped(stale)</text>
+
+        <!-- ⑥ ffmpeg run -->
+        <line x1="306" y1="296" x2="696" y2="296" stroke="#f5c451" stroke-width="2" marker-end="url(#s1)"/>
+        <text x="500" y="290" fill="#f5c451" font-size="9.5" text-anchor="middle">⑥ ffmpeg.Run — 입력1 → 출력N</text>
+        <rect x="692" y="296" width="12" height="86" rx="3" fill="#2a2410" stroke="#f5c451"/>
+
+        <!-- working 콜백 루프 -->
+        <line x1="692" y1="324" x2="312" y2="324" stroke="#8b97a8" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#s2)"/>
+        <text x="500" y="318" fill="#8b97a8" font-size="9" text-anchor="middle">진행률 콜백 (onProgress)</text>
+        <line x1="306" y1="348" x2="508" y2="348" stroke="#4fc3f7" stroke-width="1.7" marker-end="url(#s1)" class="flow-line"/>
+        <text x="408" y="342" fill="#4fc3f7" font-size="9" text-anchor="middle">Update(working) × N — throttle</text>
+
+        <!-- ffmpeg 완료 -->
+        <line x1="692" y1="382" x2="308" y2="382" stroke="#5ddf8f" stroke-width="1.8" marker-end="url(#s3)"/>
+        <text x="500" y="376" fill="#5ddf8f" font-size="9.5" text-anchor="middle">완료 (exit 0) · 출력 용량</text>
+
+        <!-- ⑦ 썸네일/카탈로그 self -->
+        <path d="M306,408 h54 v18 h-54" fill="none" stroke="#8b97a8" stroke-width="1.6" marker-end="url(#s2)"/>
+        <text x="366" y="413" fill="#8b97a8" font-size="9">⑦ 썸네일 · 카탈로그 생성 (ffmpeg)</text>
+
+        <!-- ⑧ success 보고 -->
+        <line x1="306" y1="452" x2="508" y2="452" stroke="#4fc3f7" stroke-width="2" marker-end="url(#s1)" class="flow-line"/>
+        <text x="408" y="446" fill="#4fc3f7" font-size="9.5" text-anchor="middle">⑧ Update(success) — 결과 묶음</text>
+
+        <!-- ⑨ ack -->
+        <line x1="294" y1="500" x2="84" y2="500" stroke="#5ddf8f" stroke-width="2.2" marker-end="url(#s3)"/>
+        <text x="190" y="494" fill="#5ddf8f" font-size="9.5" text-anchor="middle">⑨ terminate → msg.Ack()</text>
+        <text x="190" y="514" fill="#8b97a8" font-size="9" text-anchor="middle">state.json 비움</text>
+
+        <!-- 흐르는 토큰 -->
+        <circle r="4.5" fill="#4fc3f7" stroke="#fff" stroke-width="1">
+          <animateMotion dur="11s" repeatCount="indefinite" calcMode="linear"
+            path="M80,84 L292,84"
+            keyPoints="0;0;1;1" keyTimes="0;0.02;0.10;1"/>
+        </circle>
+        <circle r="4.5" fill="#4fc3f7" stroke="#fff" stroke-width="1">
+          <animateMotion dur="11s" repeatCount="indefinite" calcMode="linear"
+            path="M306,150 L508,150"
+            keyPoints="0;0;1;1" keyTimes="0;0.16;0.24;1"/>
+        </circle>
+        <circle r="4.5" fill="#4fc3f7" stroke="#fff" stroke-width="1">
+          <animateMotion dur="11s" repeatCount="indefinite" calcMode="linear"
+            path="M306,222 L508,222"
+            keyPoints="0;0;1;1" keyTimes="0;0.30;0.38;1"/>
+        </circle>
+        <circle r="4.5" fill="#f5c451" stroke="#fff" stroke-width="1">
+          <animateMotion dur="11s" repeatCount="indefinite" calcMode="linear"
+            path="M306,296 L696,296"
+            keyPoints="0;0;1;1" keyTimes="0;0.44;0.56;1"/>
+        </circle>
+        <circle r="4.5" fill="#5ddf8f" stroke="#fff" stroke-width="1">
+          <animateMotion dur="11s" repeatCount="indefinite" calcMode="linear"
+            path="M692,382 L308,382"
+            keyPoints="0;0;1;1" keyTimes="0;0.62;0.70;1"/>
+        </circle>
+        <circle r="4.5" fill="#4fc3f7" stroke="#fff" stroke-width="1">
+          <animateMotion dur="11s" repeatCount="indefinite" calcMode="linear"
+            path="M306,452 L508,452"
+            keyPoints="0;0;1;1" keyTimes="0;0.76;0.84;1"/>
+        </circle>
+        <circle r="4.5" fill="#5ddf8f" stroke="#fff" stroke-width="1">
+          <animateMotion dur="11s" repeatCount="indefinite" calcMode="linear"
+            path="M294,500 L84,500"
+            keyPoints="0;0;1;1" keyTimes="0;0.90;0.98;1"/>
+        </circle>
+      </svg>
+      <div class="caption">정상 경로 한 사이클. 회색 점선 화살표는 응답/콜백, 굵은 화살표는 호출. ⑤(출력 명세 조립)는 외부 통신이 없어 다이어그램에서 생략 — 아래 단계별 코드 참조.</div>
+    </div>
+  </section>
+
+  <!-- ═════════ 단계별 코드 ═════════ -->
+  <section id="p1">
+    <h2><span class="phase-chip">1</span>식별 · 복구점 저장</h2>
+    <p>메시지에서 식별자를 꺼내 로거에 박고, 처리 시작 사실을 디스크에 남긴다. 이후 모든 로그는 <code>jobId</code>/<code>entryId</code>가 자동으로 붙는다.</p>
+    <div class="code-card">
+      <div class="code-head"><span>internal/job/runner.go</span><span class="ln">L66–76</span></div>
+      <pre><code>jobID := msg.<span class="c-fn">JobID</span>()
+entryID := msg.<span class="c-fn">EntryID</span>()
+log := r.logger.<span class="c-fn">With</span>(<span class="c-str">"jobId"</span>, jobID, <span class="c-str">"entryId"</span>, entryID)
+
+processStart := time.<span class="c-fn">Now</span>()
+log.<span class="c-fn">Info</span>(<span class="c-str">"job processing start"</span>)
+
+<span class="c-com">// 처리 중 크래시에 대비해 현재 작업 정보를 상태 파일에 기록</span>
+<span class="c-key">if</span> err := r.state.<span class="c-fn">Save</span>(recovery.State{LastEntryID: entryID, LastJobID: jobID}); err != <span class="c-key">nil</span> {
+    log.<span class="c-fn">Warn</span>(<span class="c-str">"save state"</span>, <span class="c-str">"err"</span>, err)
+}</code></pre>
+    </div>
+    <div class="note">
+      <span class="tag">왜</span>
+      <code>state.Save</code>는 <strong>복구점</strong>이다. 이 작업 도중 프로세스가 죽으면, 재기동 시 <code>/init</code>이 이 값을 서버에 알려 해당 작업을 fail로 마감하게 한다. 저장 실패는 치명적이지 않으므로 <code>Warn</code>만 찍고 계속 간다.
+    </div>
+  </section>
+
+  <section id="p2">
+    <h2><span class="phase-chip">2</span>GetJob — 작업 상세 조회</h2>
+    <p>메시지엔 <code>jobId</code>만 있다. 원본 경로·프로필·프리셋·썸네일/카탈로그 설정 등 실제 작업에 필요한 모든 것은 여기서 받는다.</p>
+    <div class="code-card">
+      <div class="code-head"><span>internal/job/runner.go</span><span class="ln">L79–84</span></div>
+      <pre><code>jobResp, err := r.api.<span class="c-fn">GetJob</span>(ctx, jobID)
+<span class="c-key">if</span> err != <span class="c-key">nil</span> {
+    log.<span class="c-fn">Error</span>(<span class="c-str">"getJob failed; will redeliver"</span>, <span class="c-str">"err"</span>, err)
+    <span class="c-key">return</span>   <span class="c-com">// ack 안 함 → 큐 재전달</span>
+}
+job := &amp;jobResp.Job</code></pre>
+    </div>
+    <p>조회 실패는 보통 일시적(네트워크·서버 재시작)이다. ack 없이 <code>return</code>하면 NATS가 나중에 같은 메시지를 다시 준다. <code>api.Client</code> 자체에 재시도/백오프가 있으므로, 여기까지 err가 올라왔다면 재시도도 다 소진된 상황이다.</p>
+  </section>
+
+  <section id="p3">
+    <h2><span class="phase-chip">3</span>큐 불일치 보정</h2>
+    <p>수신한 <code>entryId</code>와 DB의 <code>queueMessageId</code>가 다를 수 있다(재작업 publish 등). <code>resolveQueueMismatch</code>가 셋 중 하나를 결정한다.</p>
+    <div class="code-card">
+      <div class="code-head"><span>internal/job/runner.go</span><span class="ln">L87–101</span></div>
+      <pre><code><span class="c-key">if</span> job.QueueMessageID != <span class="c-str">""</span> &amp;&amp; entryID != <span class="c-str">""</span> &amp;&amp; job.QueueMessageID != entryID {
+    resolved, action := r.<span class="c-fn">resolveQueueMismatch</span>(ctx, jobID, entryID, jobResp, log)
+    <span class="c-key">switch</span> action {
+    <span class="c-key">case</span> mismatchSkip:
+        r.<span class="c-fn">terminate</span>(msg, log)  <span class="c-com">// 낡은 메시지 → ack 후 폐기</span>
+        <span class="c-key">return</span>
+    <span class="c-key">case</span> mismatchRedeliver:
+        <span class="c-key">return</span>               <span class="c-com">// 불확실 → ack 안 함, 재전달 유도</span>
+    }
+    jobResp = resolved        <span class="c-com">// mismatchProceed: 최신화된 응답으로 계속</span>
+    job = &amp;jobResp.Job
+}</code></pre>
+    </div>
+    <div class="mini-grid">
+      <div class="card"><h4>mismatchSkip</h4><p style="font-size:12.5px;color:var(--fg-dim);margin:0"><code>entryId &lt; queueMessageId</code> — 재작업으로 대체된 옛 메시지. ack 후 폐기.</p></div>
+      <div class="card"><h4>mismatchProceed</h4><p style="font-size:12.5px;color:var(--fg-dim);margin:0">DB가 따라잡음(또는 마감 도달). 최신 응답으로 작업 계속.</p></div>
+      <div class="card"><h4>mismatchRedeliver</h4><p style="font-size:12.5px;color:var(--fg-dim);margin:0">조회 실패·ctx 취소 등 불확실. ack 없이 재전달 유도.</p></div>
+    </div>
+    <p style="font-size:13.5px;color:var(--fg-dim)">상세 알고리즘(15초 폴링, NATS sequence 비교)은 → <a href="internals.html#mismatch">심화 문서</a>.</p>
+  </section>
+
+  <section id="p4">
+    <h2><span class="phase-chip">4</span>start 보고</h2>
+    <p>원본 경로를 조합하고 <code>ffprobe</code>로 메타데이터를 채워 "작업 시작"을 서버에 알린다.</p>
+    <div class="code-card">
+      <div class="code-head"><span>internal/job/runner.go</span><span class="ln">L104–127</span></div>
+      <pre><code>sourcePath := filepath.<span class="c-fn">Join</span>(job.SourceBasePath, job.SourceSubPath, job.SourceFileName)
+startReq := r.<span class="c-fn">buildStartRequest</span>(ctx, sourcePath, entryID, log)
+
+startResp, err := r.api.<span class="c-fn">Update</span>(ctx, jobID, startReq)
+<span class="c-key">if</span> err != <span class="c-key">nil</span> {
+    log.<span class="c-fn">Error</span>(<span class="c-str">"start update failed; will redeliver"</span>, <span class="c-str">"err"</span>, err)
+    <span class="c-key">return</span>
+}
+<span class="c-com">// 서버가 stale 로 판단해 보고를 무시하면 작업 안 하고 ack 만</span>
+<span class="c-key">if</span> startResp != <span class="c-key">nil</span> &amp;&amp; startResp.Skipped {
+    r.<span class="c-fn">terminate</span>(msg, log)
+    <span class="c-key">return</span>
+}
+
+<span class="c-com">// 진행률 % 계산용 전체 길이: ffprobe 우선, 없으면 DB의 sourceSeconds</span>
+totalSeconds := int64(0)
+<span class="c-key">if</span> startReq.SourceDuration != <span class="c-str">""</span> {
+    totalSeconds = <span class="c-fn">hmsToSeconds</span>(startReq.SourceDuration)
+}
+<span class="c-key">if</span> totalSeconds == <span class="c-num">0</span> &amp;&amp; job.SourceSeconds &gt; <span class="c-num">0</span> {
+    totalSeconds = job.SourceSeconds
+}</code></pre>
+    </div>
+    <div class="warn-box">
+      <span class="tag">stale 가드</span>
+      서버가 <code>skipped=true</code>로 답하면 = 이미 다른 에이전트/재작업이 처리 중. 여기서 트랜스코딩을 시작하면 출력이 충돌하므로 즉시 ack 후 종료한다. <code>buildStartRequest</code>는 ffprobe 실패 시 <code>os.Stat</code>으로 용량만이라도 확보한다(fallback).
+    </div>
+  </section>
+
+  <section id="p5">
+    <h2><span class="phase-chip">5</span>출력 명세 조립</h2>
+    <p>외부 통신 없는 순수 변환 단계. <code>details</code>(출력 단위)를 정렬하고, 각각에 맞는 <code>ProfileItem</code>(코덱/해상도/비트레이트)을 찾아 ffmpeg 출력 명세로 묶는다.</p>
+    <div class="code-card">
+      <div class="code-head"><span>internal/job/runner.go</span><span class="ln">L130–154</span></div>
+      <pre><code><span class="c-com">// SortOrder 순 정렬 (원본 슬라이스는 건드리지 않음)</span>
+details := <span class="c-fn">append</span>([]api.JobDetail(<span class="c-key">nil</span>), job.Details...)
+sort.<span class="c-fn">SliceStable</span>(details, <span class="c-key">func</span>(i, j int) bool {
+    <span class="c-key">return</span> details[i].SortOrder &lt; details[j].SortOrder
+})
+
+itemIndex := <span class="c-fn">indexProfileItems</span>(jobResp.Profiles)  <span class="c-com">// (profileId,presetId) → ProfileItem</span>
+
+outputs := <span class="c-fn">make</span>([]ffmpeg.OutputSpec, <span class="c-num">0</span>, <span class="c-fn">len</span>(details))
+<span class="c-key">for</span> i := <span class="c-key">range</span> details {
+    d := &amp;details[i]
+    item := itemIndex[[<span class="c-num">2</span>]int64{d.ProfileID, d.PresetID}]
+    <span class="c-key">if</span> item == <span class="c-key">nil</span> {
+        <span class="c-com">// 대응 프리셋 없음 → 영구 실패</span>
+        r.<span class="c-fn">reportFail</span>(ctx, jobID, entryID, <span class="c-str">"profile item not found..."</span>, log)
+        r.<span class="c-fn">terminate</span>(msg, log)
+        <span class="c-key">return</span>
+    }
+    outputs = <span class="c-fn">append</span>(outputs, ffmpeg.OutputSpec{Detail: d, Item: item})
+}</code></pre>
+    </div>
+    <div class="bug-box">
+      <span class="tag">영구 실패</span>
+      프리셋이 없는 건 데이터 문제라 재시도해도 안 풀린다. 따라서 <strong>일시 오류와 달리</strong> <code>reportFail</code>로 fail 보고 후 ack 한다 — 재전달해봐야 무한 실패만 반복하기 때문.
+    </div>
+  </section>
+
+  <section id="p6">
+    <h2><span class="phase-chip">6</span>ffmpeg 실행</h2>
+    <p>입력 1개 → 출력 N개의 ffmpeg 인자를 조립하고 실행한다. 진행률 콜백으로 주기적 working 보고를 보낸다.</p>
+    <div class="code-card">
+      <div class="code-head"><span>internal/job/runner.go</span><span class="ln">L157–194</span></div>
+      <pre><code>ffJob, err := ffmpeg.<span class="c-fn">BuildJob</span>(sourcePath, outputs, ffmpeg.BuildOptions{Policy: r.policy})
+<span class="c-key">if</span> err != <span class="c-key">nil</span> {
+    r.<span class="c-fn">reportFail</span>(...); r.<span class="c-fn">terminate</span>(msg, log); <span class="c-key">return</span>
+}
+
+onProgress := r.<span class="c-fn">makeProgressCallback</span>(ctx, jobID, entryID, presetIDs, log)
+result, runErr := r.ffmpeg.<span class="c-fn">Run</span>(ctx, ffJob, ffmpeg.RunOptions{
+    TotalSeconds: totalSeconds,
+    OnProgress:   onProgress,
+})
+
+<span class="c-key">if</span> runErr != <span class="c-key">nil</span> || (result != <span class="c-key">nil</span> &amp;&amp; result.ExitCode != <span class="c-num">0</span>) {
+    <span class="c-key">if</span> ctx.<span class="c-fn">Err</span>() != <span class="c-key">nil</span> {
+        <span class="c-com">// 종료 신호로 중단 → 실패 아님, 재전달 대상</span>
+        <span class="c-key">return</span>
+    }
+    r.<span class="c-fn">reportFail</span>(ctx, jobID, entryID, remarks, log)
+    r.<span class="c-fn">terminate</span>(msg, log)
+    <span class="c-key">return</span>
+}</code></pre>
+    </div>
+    <div class="note">
+      <span class="tag">중요</span>
+      ffmpeg 실패라도 <code>ctx.Err()</code>가 있으면 = 우리가 종료시킨 것 → 작업 실패가 아니라 <strong>재전달 대상</strong>. 이 분기를 빠뜨리면 graceful shutdown 때마다 멀쩡한 작업이 fail로 마감된다.
+    </div>
+    <p style="font-size:13.5px;color:var(--fg-dim)"><code>makeProgressCallback</code>은 진행률이 올랐고 직전 보고로부터 <code>workingInterval</code>이 지났을 때만 보고한다(throttle). ffmpeg가 여러 고루틴에서 콜백을 호출하므로 내부에서 <code>mutex</code>로 보호한다.</p>
+
+    <div class="progress-demo" style="margin-top:18px">
+      <div class="legend">
+        <span><span class="dot" style="background:#5ddf8f"></span> working 보고 — 진행률 상승 + 간격 충족 시</span>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill good" id="demoBar" style="width:0%">0%</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="p7">
+    <h2><span class="phase-chip">7</span>썸네일 · 카탈로그</h2>
+    <p>출력별로 부가 산출물을 만들고 완료 보고용 <code>SuccessLine</code>을 구성한다.</p>
+    <div class="code-card">
+      <div class="code-head"><span>internal/job/runner.go</span><span class="ln">L199–229</span></div>
+      <pre><code><span class="c-key">for</span> i := <span class="c-key">range</span> details {
+    line := api.SuccessLine{
+        PresetID: d.PresetID, TranscodingSt: <span class="c-str">"success"</span>,
+        TranscodingPrg: <span class="c-num">100</span>, VideoFileSize: size,
+        ThumbSt: <span class="c-str">"pass"</span>, CatalogSt: <span class="c-str">"pass"</span>, Remarks: <span class="c-str">"ok"</span>,
+    }
+    <span class="c-com">// 썸네일/카탈로그는 부가 산출물 — 실패해도 작업 전체는 성공</span>
+    extraRemarks := []string{}
+    r.<span class="c-fn">attachThumbnail</span>(ctx, sourcePath, d, item, &amp;line, &amp;extraRemarks, dlog)
+    r.<span class="c-fn">attachCatalog</span>(ctx, sourcePath, d, item, totalSeconds, &amp;line, &amp;extraRemarks, dlog)
+    successLines = <span class="c-fn">append</span>(successLines, line)
+}</code></pre>
+    </div>
+    <div class="note">
+      <span class="tag">부분 실패</span>
+      썸네일·카탈로그가 깨져도 트랜스코딩 자체는 성공으로 본다. 실패는 <code>line.ThumbSt = "fail"</code>과 <code>remarks</code>에만 기록 — 영상은 멀쩡한데 썸네일 하나 때문에 전체를 재작업할 이유가 없기 때문.
+    </div>
+  </section>
+
+  <section id="p8">
+    <h2><span class="phase-chip">8</span>success 보고 · ack</h2>
+    <div class="code-card">
+      <div class="code-head"><span>internal/job/runner.go</span><span class="ln">L232–249</span></div>
+      <pre><code>successResp, err := r.api.<span class="c-fn">Update</span>(ctx, jobID, successReq)
+<span class="c-key">if</span> err != <span class="c-key">nil</span> {
+    log.<span class="c-fn">Error</span>(<span class="c-str">"success update failed; will redeliver"</span>, <span class="c-str">"err"</span>, err)
+    <span class="c-key">return</span>
+}
+<span class="c-key">if</span> successResp != <span class="c-key">nil</span> &amp;&amp; successResp.Skipped {
+    <span class="c-com">// stale 라도 ffmpeg 는 이미 끝남 → 그대로 ack</span>
+    log.<span class="c-fn">Warn</span>(<span class="c-str">"success update skipped (stale); ack anyway"</span>)
+}
+
+r.<span class="c-fn">terminate</span>(msg, log)  <span class="c-com">// msg.Ack() + state.json 비움</span></code></pre>
+    </div>
+    <p>success 보고만 실패하면(네트워크) ack 없이 <code>return</code> → 재전달된다. 단 ffmpeg는 이미 끝났으므로, 재전달된 실행에서 stale 가드(④)가 작동해 빠르게 ack로 정리된다. 서버가 success를 stale로 무시하더라도 작업물은 완성됐으니 ack를 강행한다.</p>
+  </section>
+
+  <!-- ───────── 결정 매트릭스 ───────── -->
+  <section id="matrix">
+    <h2>결정 매트릭스</h2>
+    <p><code>Process</code> 안의 모든 분기를 한 표로. "이 메시지를 다시 받을 필요가 있는가"가 ack 여부를 가른다.</p>
+    <table>
+      <tr><th>단계</th><th>상황</th><th>호출</th><th>메시지</th></tr>
+      <tr><td>②</td><td>GetJob 실패</td><td><code>return</code></td><td class="dt-noack">재전달</td></tr>
+      <tr><td>③</td><td>큐 불일치 — 옛 메시지</td><td><code>terminate</code></td><td class="dt-ack">ack 폐기</td></tr>
+      <tr><td>③</td><td>큐 불일치 — 불확실</td><td><code>return</code></td><td class="dt-noack">재전달</td></tr>
+      <tr><td>④</td><td>start 보고 실패</td><td><code>return</code></td><td class="dt-noack">재전달</td></tr>
+      <tr><td>④</td><td>start — 서버가 skipped</td><td><code>terminate</code></td><td class="dt-ack">ack 폐기</td></tr>
+      <tr><td>⑤</td><td>프리셋 없음 / BuildJob 실패</td><td class="dt-fail"><code>reportFail</code>+<code>terminate</code></td><td class="dt-ack">ack 폐기</td></tr>
+      <tr><td>⑥</td><td>ffmpeg 실패 — ctx 취소</td><td><code>return</code></td><td class="dt-noack">재전달</td></tr>
+      <tr><td>⑥</td><td>ffmpeg 실패 — 그 외</td><td class="dt-fail"><code>reportFail</code>+<code>terminate</code></td><td class="dt-ack">ack 폐기</td></tr>
+      <tr><td>⑧</td><td>success 보고 실패</td><td><code>return</code></td><td class="dt-noack">재전달</td></tr>
+      <tr><td>⑧</td><td>정상 완료</td><td><code>terminate</code></td><td class="dt-ack">ack 폐기</td></tr>
+    </table>
+  </section>
+
+  <!-- ───────── 3가지 결말 ───────── -->
+  <section id="outcomes">
+    <h2>3가지 결말</h2>
+    <p>버튼을 눌러 각 결말의 경로를 확인.</p>
+    <div class="toggle-row">
+      <button class="toggle-btn active" data-oc="ok">✅ 성공</button>
+      <button class="toggle-btn" data-oc="fail">🛑 영구 실패 / stale</button>
+      <button class="toggle-btn" data-oc="redeliver">🔄 일시 오류</button>
+    </div>
+
+    <div class="scenario active" data-oc="ok">
+      <div class="outcome-card ok">
+        <h4>✅ 성공 — success 보고 후 ack</h4>
+        <p>전 단계 통과. ffmpeg가 exit 0으로 끝나고 success 보고까지 완료.</p>
+        <div class="path-trace">① 복구점 → ② GetJob → ④ start ok → ⑥ ffmpeg exit 0 → ⑦ 썸네일/카탈로그 → ⑧ success → <span style="color:var(--ok)">terminate() · Ack()</span></div>
+      </div>
+    </div>
+    <div class="scenario" data-oc="fail">
+      <div class="outcome-card err">
+        <h4>🛑 영구 실패 / stale — fail 보고 후 ack</h4>
+        <p>재시도해도 안 풀리는 문제(프리셋 없음, ffmpeg 비정상 종료) 또는 이미 처리된 메시지(stale). 재전달은 무의미하므로 ack로 제거한다.</p>
+        <div class="path-trace">… → 오류 감지 → <span style="color:var(--err)">reportFail() — fail 보고</span> → <span style="color:var(--ok)">terminate() · Ack()</span></div>
+        <div class="path-trace">stale 경우: 서버 skipped 응답 → reportFail 없이 바로 terminate()</div>
+      </div>
+    </div>
+    <div class="scenario" data-oc="redeliver">
+      <div class="outcome-card warn">
+        <h4>🔄 일시 오류 — ack 없이 return</h4>
+        <p>네트워크 단절, 서버 재시작, graceful shutdown(ctx 취소) 등 시간이 지나면 풀릴 문제. ack를 하지 않고 함수를 빠져나가면 NATS가 같은 메시지를 다시 배달한다.</p>
+        <div class="path-trace">… → 일시 오류 감지 → <span style="color:var(--warn)">return (Ack 호출 안 함)</span> → NATS redeliver → Process() 재진입</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───────── 헬퍼 ───────── -->
+  <section id="helpers">
+    <h2>협력 헬퍼 함수</h2>
+    <p><code>Process</code>가 위임하는 같은 파일 내 함수들.</p>
+    <table>
+      <tr><th>함수</th><th>역할</th></tr>
+      <tr><td><span class="helper-name">buildStartRequest</span></td><td>ffprobe로 원본 해상도·길이·용량 추출 → start 요청 작성. ffprobe 실패 시 os.Stat fallback (30초 타임아웃).</td></tr>
+      <tr><td><span class="helper-name">resolveQueueMismatch</span></td><td>entryId vs queueMessageId 불일치 시 skip/proceed/redeliver 판정 (NATS sequence 비교 + 15초 폴링).</td></tr>
+      <tr><td><span class="helper-name">makeProgressCallback</span></td><td>진행률 콜백 생성. 진행률 상승 + workingInterval 경과 시에만 working 보고 (mutex 보호).</td></tr>
+      <tr><td><span class="helper-name">attachThumbnail</span></td><td>ThumbYn=="Y"면 썸네일 생성, 결과를 SuccessLine에 반영. 실패해도 작업 중단 안 함.</td></tr>
+      <tr><td><span class="helper-name">attachCatalog</span></td><td>CatalogYn=="Y"면 카탈로그 이미지 생성. 길이 미상/장수 0이하면 skip + fail 표시.</td></tr>
+      <tr><td><span class="helper-name">terminate</span></td><td>msg.Ack() + state.json 비움. 더 처리할 필요 없을 때 호출.</td></tr>
+      <tr><td><span class="helper-name">reportFail</span></td><td>fail 모드로 서버에 실패 보고 (remarks 1000자 컷).</td></tr>
+      <tr><td><span class="helper-name">indexProfileItems</span></td><td>(profileId, presetId) → ProfileItem 조회 맵 생성.</td></tr>
+      <tr><td><span class="helper-name">hmsToSeconds</span></td><td>"HH:MM:SS" → 초. 형식 오류 시 0.</td></tr>
+      <tr><td><span class="helper-name">parseSeq</span> · <span class="helper-name">filenameWithoutExt</span></td><td>NATS sequence 파싱 / 확장자 제거.</td></tr>
+    </table>
+  </section>
+
+  <footer>
+    cast-transcoder-agent 코드 설명서 · <code>job.Process()</code> 상세 · 생성일 2026-05-18 · ← <a href="index.html">전체 설명서</a> · → <a href="internals.html">ffmpeg &amp; 큐 심화</a>
+  </footer>
+</main>
+
+<script>
+// 결말 토글
+document.querySelectorAll('.toggle-btn').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    var oc = btn.dataset.oc;
+    document.querySelectorAll('.toggle-btn').forEach(function (b) { b.classList.toggle('active', b === btn); });
+    document.querySelectorAll('.scenario').forEach(function (s) {
+      s.classList.toggle('active', s.dataset.oc === oc);
+    });
+  });
+});
+
+// 진행률 바 데모 — working 보고 시뮬레이션
+(function () {
+  var bar = document.getElementById('demoBar');
+  if (!bar) return;
+  var pct = 0;
+  setInterval(function () {
+    pct += 7 + Math.floor(Math.random() * 12);
+    if (pct >= 100) pct = 100;
+    bar.style.width = pct + '%';
+    bar.textContent = pct + '%';
+    if (pct >= 100) { setTimeout(function () { pct = 0; bar.style.width = '0%'; bar.textContent = '0%'; }, 1400); }
+  }, 900);
+})();
+</script>
+
+</body>
+</html>
